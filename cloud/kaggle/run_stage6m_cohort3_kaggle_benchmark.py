@@ -414,34 +414,64 @@ def run_cohort3_benchmark(
             audio_lengths = [len(w) for w in batch_waveforms]
 
             # Arm 2: Unconditional SUTA adaptation update (entropy + MCC on valid acoustic frames)
-            arm2_optimizer.zero_grad()
-            loss_arm2, _, _ = compute_masked_suta_loss(
-                model=arm2_model,
-                input_values=adapt_inputs.input_values,
-                audio_lengths=audio_lengths,
-                temperature=2.5,
-                alpha=0.5
+            # WS-03 (Phase 8): All adaptation updates route through AtomicCandidateManager safe
+            # transaction. Arm 2 has no gate: promote candidate unconditionally if numerically valid.
+            arm2_candidate_model, arm2_candidate_optimizer = arm2_manager.create_candidate()
+            _arm2_adapt_inputs = adapt_inputs  # captured for lambda closure
+            _arm2_audio_lengths = audio_lengths
+            arm2_result = arm2_manager.execute_candidate_transaction(
+                candidate_model=arm2_candidate_model,
+                candidate_optimizer=arm2_candidate_optimizer,
+                loss_fn=lambda: compute_masked_suta_loss(
+                    model=arm2_candidate_model,
+                    input_values=_arm2_adapt_inputs.input_values,
+                    audio_lengths=_arm2_audio_lengths,
+                    temperature=2.5,
+                    alpha=0.5
+                )[0]
             )
-            loss_arm2.backward()
-            arm2_optimizer.step()
+            if arm2_result.numerical_status == "SUCCESS_FINITE":
+                arm2_manager.promote_candidate(arm2_candidate_model, arm2_candidate_optimizer)
+            else:
+                # Numerical guard fired: discard and verify live state invariant
+                arm2_manager.discard_candidate(arm2_candidate_model, arm2_candidate_optimizer)
+                print(f"[WS-03 GUARD] Arm 2 numerical guard fired at window {win_idx}: "
+                      f"{arm2_result.numerical_status} — {arm2_result.failure_reason}")
+            del arm2_candidate_model, arm2_candidate_optimizer
 
             # Arm 3: DSG Gate-Controlled SUTA update
-            # Generate candidate parameters in sandbox
+            # WS-03 (Phase 8): Candidate adaptation routes through safe transaction.
+            # Capture live hash before adaptation to verify invariance on rejection/guard.
+            hash_before_adapt = arm3_manager.get_live_model_hash()
             candidate_arm3 = copy.deepcopy(arm3_model)
             candidate_arm3.eval()
             cand_optimizer = setup_suta_optimizer(candidate_arm3, lr=1e-4)
             cand_optimizer.load_state_dict(arm3_optimizer.state_dict())
 
-            cand_optimizer.zero_grad()
-            loss_arm3, _, _ = compute_masked_suta_loss(
-                model=candidate_arm3,
-                input_values=adapt_inputs.input_values,
-                audio_lengths=audio_lengths,
-                temperature=2.5,
-                alpha=0.5
+            _arm3_adapt_inputs = adapt_inputs  # captured for lambda closure
+            _arm3_audio_lengths = audio_lengths
+            arm3_result = arm3_manager.execute_candidate_transaction(
+                candidate_model=candidate_arm3,
+                candidate_optimizer=cand_optimizer,
+                loss_fn=lambda: compute_masked_suta_loss(
+                    model=candidate_arm3,
+                    input_values=_arm3_adapt_inputs.input_values,
+                    audio_lengths=_arm3_audio_lengths,
+                    temperature=2.5,
+                    alpha=0.5
+                )[0]
             )
-            loss_arm3.backward()
-            cand_optimizer.step()
+
+            if arm3_result.numerical_status != "SUCCESS_FINITE":
+                # Numerical guard fired: discard candidate, verify live invariant, skip gate
+                arm3_manager.discard_candidate(
+                    candidate_arm3, cand_optimizer,
+                    expected_live_model_hash=hash_before_adapt
+                )
+                del candidate_arm3, cand_optimizer
+                print(f"[WS-03 GUARD] Arm 3 numerical guard fired at window {win_idx}: "
+                      f"{arm3_result.numerical_status} — {arm3_result.failure_reason}")
+                continue  # skip gate evaluation for this window
 
             # Evaluate Candidate against Sentinel Gate-Reference Panel
             # Sentinel panel evaluates non-inferiority and zero disparity growth
