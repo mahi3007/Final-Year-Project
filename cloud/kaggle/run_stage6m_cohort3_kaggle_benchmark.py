@@ -37,6 +37,7 @@ import random
 import sys
 import time
 import subprocess
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -72,6 +73,9 @@ EXPECTED_LEDGER_SHA256 = "b242282ef1586219885f475fba0d1de117e7b68289ca9a42e36378
 MODEL_ID = "facebook/wav2vec2-base-960h"
 REGISTERED_SEED = 20261101
 WINDOW_SIZE_K = 4
+# WS-05 (Phase 8): Sentinel inference batch size for 1,500-clip full panel evaluation.
+# Placeholder value: TBD from WS-07 GPU testing (U-03). Sized conservatively for CPU runs.
+SENTINEL_BATCH_SIZE = 50
 
 
 def compute_sha256(path: Path) -> str:
@@ -339,6 +343,53 @@ def run_cohort3_benchmark(
     records_jsonl = output_dir / "prequential_stream_records.jsonl"
 
     start_window_idx = 0
+    # WS-05 (Phase 8): Run-level UUID for JSONL audit and checkpoint integrity (D-03).
+    # Assigned once per process invocation; persistent across checkpoint resume sessions in WS-06 scope.
+    run_id = str(uuid.uuid4())
+    print(f"  Run ID (this session): {run_id}")
+
+    # WS-05 (Phase 8): Live-error cache for sentinel inference.
+    # Cache is keyed to (live_model_hash, sentinel_manifest_hash) to ensure invalidation
+    # whenever the live model changes via promotion. The sentinel manifest hash is computed
+    # once at startup and never changes (gate_records are fixed for the benchmark run).
+    # On promotion, live_model_hash changes -> cache miss -> live errors recomputed.
+    # On rejection/guard, live_model_hash unchanged -> cache hit -> live errors reused.
+    _sentinel_manifest_hash: str = hashlib.sha256(
+        json.dumps(
+            [{"recording_id": r["recording_id"], "transcript": r["transcript"]} for r in gate_records],
+            sort_keys=True
+        ).encode("utf-8")
+    ).hexdigest()
+    _live_error_cache: Dict[str, List[int]] = {}
+
+    def get_or_compute_live_errors(
+        current_live_model_hash: str,
+        eligible_recs: List[Dict],
+        eligible_waves: List[np.ndarray],
+    ) -> List[int]:
+        """
+        Returns cached per-utterance live edit-distance error list if live model hash matches.
+        Recomputes via full sentinel inference if cache is stale (live model was promoted).
+        Cache key: (live_model_hash, sentinel_manifest_hash).
+        """
+        cache_key = current_live_model_hash + "|" + _sentinel_manifest_hash
+        if cache_key in _live_error_cache:
+            return _live_error_cache[cache_key]
+        # Cache miss: run batched live-model inference over the full eligible panel
+        all_live_errors: List[int] = []
+        for batch_start in range(0, len(eligible_recs), SENTINEL_BATCH_SIZE):
+            batch_recs = eligible_recs[batch_start:batch_start + SENTINEL_BATCH_SIZE]
+            batch_waves = eligible_waves[batch_start:batch_start + SENTINEL_BATCH_SIZE]
+            live_hyps_batch = batch_transcribe(arm3_model, processor, batch_waves, device)
+            for i, rec in enumerate(batch_recs):
+                ref_norm = rec["reference"]  # already normalized during eligible_records construction
+                hyp_norm = TextNormalizer.normalize(live_hyps_batch[i])
+                m = compute_utterance_metrics(ref_norm, hyp_norm)
+                all_live_errors.append(m.substitutions + m.deletions + m.insertions)
+        _live_error_cache.clear()   # evict any stale entry
+        _live_error_cache[cache_key] = all_live_errors
+        return all_live_errors
+
     if resume and checkpoint_pointer.exists():
         print("\n[Step 5] Checkpoint Detected! Inspecting for Trajectory Resume...")
         with open(checkpoint_pointer, "r", encoding="utf-8") as f:
@@ -373,6 +424,57 @@ def run_cohort3_benchmark(
         clip_path = audio_dir / f"{rec_id}.mp3"
         gate_cache[rec_id] = load_and_resample_audio(clip_path, target_sr=16000)[0]
     print(f"  Pre-cached {len(gate_cache)} gate-reference clips.")
+
+    # WS-05 (Phase 8 / U-05-A): Build the canonical eligible-records list once.
+    # Strategy: single-pass over the full 1,500-clip gate_records panel.
+    # Exclusion rule: utterances with zero-length normalized reference are excluded.
+    # Only zero-reference-length utterances may be excluded (approved rule).
+    # All five arrays passed to evaluate_candidate() derive from this list in lock-step.
+    print("\n[Step 6b] Building Canonical Eligible Sentinel Records (U-05-A single-pass)...")
+    eligible_records: List[Dict] = []
+    excluded_by_stratum: Dict[str, int] = {}
+    for idx, record in enumerate(gate_records):
+        raw_transcript = record.get("transcript", "")
+        reference = TextNormalizer.normalize(raw_transcript) if raw_transcript else ""
+        reference_length = len(reference.split()) if reference.strip() else 0
+        if reference_length <= 0:
+            stratum = record.get("stratum_code", "unknown")
+            excluded_by_stratum[stratum] = excluded_by_stratum.get(stratum, 0) + 1
+            continue
+        eligible_records.append({
+            "recording_id": record["recording_id"],
+            "speaker_id":   record["speaker_id"],
+            "stratum_code": record["stratum_code"],
+            "reference":    reference,          # pre-normalized, length > 0 guaranteed
+            "ref_length":   reference_length,
+            "original_index": idx,
+        })
+
+    # Build the aligned waveform list from the same eligible_records order
+    eligible_waves: List[np.ndarray] = [
+        gate_cache[rec["recording_id"]] for rec in eligible_records
+    ]
+
+    print(f"  Eligible sentinel records: {len(eligible_records)} / {len(gate_records)}")
+    if excluded_by_stratum:
+        print(f"  Excluded (zero-ref-length) by stratum: {excluded_by_stratum}")
+    else:
+        print("  No records excluded (all 1,500 have positive reference length).")
+
+    # Pre-build the fixed arrays that never change between windows (speaker_ids, stratum_groups, ref_lengths)
+    sentinel_speaker_ids:    List[str] = [rec["speaker_id"]   for rec in eligible_records]
+    sentinel_stratum_groups: List[str] = [rec["stratum_code"] for rec in eligible_records]
+    sentinel_ref_lengths:    List[int] = [rec["ref_length"]   for rec in eligible_records]
+
+    # Mandatory pre-flight assertions (U-05-A alignment contract)
+    assert len(sentinel_speaker_ids) == len(sentinel_stratum_groups), "speaker_ids / stratum_groups length mismatch"
+    assert len(sentinel_speaker_ids) == len(sentinel_ref_lengths),    "speaker_ids / ref_lengths length mismatch"
+    assert len(sentinel_speaker_ids) == len(eligible_waves),          "speaker_ids / eligible_waves length mismatch"
+    assert all(length > 0 for length in sentinel_ref_lengths),        "Zero-length reference slipped through filter"
+    assert set(sentinel_stratum_groups) == {"australia", "canada", "england", "south_asian", "us"}, (
+        f"Missing required strata: observed={set(sentinel_stratum_groups)}"
+    )
+    print(f"  Sentinel alignment assertions passed: {len(eligible_records)} records, 5 strata verified.")
 
     # 8. Main Streaming Adaptation Loop
     t_stream_start = time.time()
@@ -440,13 +542,12 @@ def run_cohort3_benchmark(
             del arm2_candidate_model, arm2_candidate_optimizer
 
             # Arm 3: DSG Gate-Controlled SUTA update
-            # WS-03 (Phase 8): Candidate adaptation routes through safe transaction.
-            # Capture live hash before adaptation to verify invariance on rejection/guard.
+            # WS-05 (Phase 8): Candidate creation via ACM create_candidate() (Policy B / D-01).
+            # Manual deepcopy + setup_suta_optimizer removed; clone_optimizer() inside ACM
+            # preserves live optimizer moments (warm-start) with fully isolated storage.
             hash_before_adapt = arm3_manager.get_live_model_hash()
-            candidate_arm3 = copy.deepcopy(arm3_model)
+            candidate_arm3, cand_optimizer = arm3_manager.create_candidate()
             candidate_arm3.eval()
-            cand_optimizer = setup_suta_optimizer(candidate_arm3, lr=1e-4)
-            cand_optimizer.load_state_dict(arm3_optimizer.state_dict())
 
             _arm3_adapt_inputs = adapt_inputs  # captured for lambda closure
             _arm3_audio_lengths = audio_lengths
@@ -463,43 +564,78 @@ def run_cohort3_benchmark(
             )
 
             if arm3_result.numerical_status != "SUCCESS_FINITE":
-                # Numerical guard fired: discard candidate, verify live invariant, skip gate
+                # Numerical guard fired: discard candidate, verify live invariant, skip gate.
+                # NOTE: `continue` is intentionally retained here pending WS-06 centralized
+                # finalizer authorization. Do not remove until WS-06 is implemented together.
                 arm3_manager.discard_candidate(
                     candidate_arm3, cand_optimizer,
                     expected_live_model_hash=hash_before_adapt
                 )
                 del candidate_arm3, cand_optimizer
-                print(f"[WS-03 GUARD] Arm 3 numerical guard fired at window {win_idx}: "
+                print(f"[WS-05 GUARD] Arm 3 numerical guard fired at window {win_idx}: "
                       f"{arm3_result.numerical_status} — {arm3_result.failure_reason}")
-                continue  # skip gate evaluation for this window
+                continue  # WS-06: replace with structured if/else + finalizer
 
-            # Evaluate Candidate against Sentinel Gate-Reference Panel
-            # Sentinel panel evaluates non-inferiority and zero disparity growth
-            sample_sentinel = gate_records[:20]  # Balanced sentinel evaluation
-            sample_waves = [gate_cache[r["recording_id"]] for r in sample_sentinel]
-            ref_texts = [r["transcript"] for r in sample_sentinel]
+            # WS-05: Evaluate Candidate against Full 1,500-clip Sentinel Panel (authoritative DSG gate)
+            # U-05-A: Use canonical eligible_records list (single-pass, pre-built above).
+            # All five arrays share the same index order — no speaker-ID membership alignment.
 
-            live_hyps = batch_transcribe(arm3_model, processor, sample_waves, device)
-            cand_hyps = batch_transcribe(candidate_arm3, processor, sample_waves, device)
+            # 1. Retrieve or compute per-utterance live errors (hash-keyed cache)
+            current_live_hash = arm3_manager.get_live_model_hash()
+            live_errors: List[int] = get_or_compute_live_errors(
+                current_live_hash, eligible_records, eligible_waves
+            )
 
-            # Calculate Sentinel WERs
-            err_live, err_cand, words = 0, 0, 0
-            for k_idx, r in enumerate(sample_sentinel):
-                ref_norm = TextNormalizer.normalize(ref_texts[k_idx])
-                m_live = compute_utterance_metrics(ref_norm, TextNormalizer.normalize(live_hyps[k_idx]))
-                m_cand = compute_utterance_metrics(ref_norm, TextNormalizer.normalize(cand_hyps[k_idx]))
-                err_live += (m_live.substitutions + m_live.deletions + m_live.insertions)
-                err_cand += (m_cand.substitutions + m_cand.deletions + m_cand.insertions)
-                words += m_live.reference_length
+            # 2. Compute per-utterance candidate errors via batched sentinel inference
+            cand_errors: List[int] = []
+            for batch_start in range(0, len(eligible_records), SENTINEL_BATCH_SIZE):
+                batch_recs = eligible_records[batch_start:batch_start + SENTINEL_BATCH_SIZE]
+                batch_waves = eligible_waves[batch_start:batch_start + SENTINEL_BATCH_SIZE]
+                cand_hyps_batch = batch_transcribe(candidate_arm3, processor, batch_waves, device)
+                for i, rec in enumerate(batch_recs):
+                    hyp_norm = TextNormalizer.normalize(cand_hyps_batch[i])
+                    m = compute_utterance_metrics(rec["reference"], hyp_norm)
+                    cand_errors.append(m.substitutions + m.deletions + m.insertions)
 
-            wer_live = err_live / max(words, 1)
-            wer_cand = err_cand / max(words, 1)
+            # 3. Mandatory alignment assertions before gate call (U-05-A contract)
+            assert len(sentinel_speaker_ids) == len(sentinel_stratum_groups)
+            assert len(sentinel_speaker_ids) == len(live_errors)
+            assert len(sentinel_speaker_ids) == len(cand_errors)
+            assert len(sentinel_speaker_ids) == len(sentinel_ref_lengths)
+            assert all(length > 0 for length in sentinel_ref_lengths)
+            assert set(sentinel_stratum_groups) == {"australia", "canada", "england", "south_asian", "us"}
 
-            # Safety Gate Decision: Strict non-inferiority
-            accepted = (wer_cand <= wer_live)
-            if accepted:
-                arm3_model.load_state_dict(candidate_arm3.state_dict())
-                arm3_optimizer.load_state_dict(cand_optimizer.state_dict())
+            # 4. Call authoritative DSG gate with per-utterance arrays
+            # window_id = win_idx (raw stream window index; OBF look-index convention preserved, U-01)
+            gate_result = safety_gate.evaluate_candidate(
+                window_id=win_idx,
+                speaker_ids=sentinel_speaker_ids,
+                stratum_groups=sentinel_stratum_groups,
+                live_errors=live_errors,
+                cand_errors=cand_errors,
+                ref_lengths=sentinel_ref_lengths,
+            )
+
+            # 5. Atomic promotion or discard based on gate_result.passed_gate
+            if gate_result.passed_gate:
+                # ACM atomic promotion: candidate model + optimizer promoted together (D-01, D-03)
+                new_model_hash, new_opt_hash = arm3_manager.promote_candidate(
+                    candidate_arm3, cand_optimizer
+                )
+                print(f"[WS-05 GATE] Window {win_idx}: ACCEPT "
+                      f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
+                      f"new_model_hash={new_model_hash[:12]})")
+                # Invalidate live-error cache: live model has changed after promotion
+                _live_error_cache.clear()
+            else:
+                # Gate rejected: discard candidate, verify live state invariant
+                arm3_manager.discard_candidate(
+                    candidate_arm3, cand_optimizer,
+                    expected_live_model_hash=hash_before_adapt
+                )
+                print(f"[WS-05 GATE] Window {win_idx}: REJECT "
+                      f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
+                      f"reasons={gate_result.rejection_reasons[:1]})")
 
             del candidate_arm3, cand_optimizer
 
@@ -509,22 +645,51 @@ def run_cohort3_benchmark(
             state_path = checkpoint_dir / state_filename
             with open(records_jsonl, "r", encoding="utf-8") as rf_cnt:
                 rec_lines_cnt = sum(1 for _ in rf_cnt)
+            # WS-05 (Phase 8 / D-03): Extended checkpoint dict with optimizer policy ID,
+            # model/optimizer hashes and run_id for consistency verification on resume.
+            # Hash capture failures are non-fatal but must not be silently swallowed;
+            # a string sentinel value is recorded so verifiers can detect the gap.
+            try:
+                _arm2_model_hash = compute_model_parameter_hash(arm2_model)
+            except Exception as _he:
+                _arm2_model_hash = f"HASH_CAPTURE_FAILED:{_he}"
+            try:
+                _arm3_model_hash = compute_model_parameter_hash(arm3_model)
+            except Exception as _he:
+                _arm3_model_hash = f"HASH_CAPTURE_FAILED:{_he}"
+            try:
+                _arm2_opt_hash = compute_optimizer_state_hash(arm2_optimizer)
+            except Exception as _he:
+                _arm2_opt_hash = f"HASH_CAPTURE_FAILED:{_he}"
+            try:
+                _arm3_opt_hash = compute_optimizer_state_hash(arm3_optimizer)
+            except Exception as _he:
+                _arm3_opt_hash = f"HASH_CAPTURE_FAILED:{_he}"
+
             torch.save({
-                "arm1_param_hash": compute_model_parameter_hash(arm1_model),
-                "arm2_state": {k: v.cpu() for k, v in arm2_model.state_dict().items() if "layer_norm" in k},
-                "arm2_opt_state": arm2_optimizer.state_dict(),
-                "arm3_state": {k: v.cpu() for k, v in arm3_model.state_dict().items() if "layer_norm" in k},
-                "arm3_opt_state": arm3_optimizer.state_dict(),
-                "rng_state": capture_full_rng_state(),
-                "records_jsonl_lines": rec_lines_cnt,
-                "window_idx": win_idx
+                "arm1_param_hash":      compute_model_parameter_hash(arm1_model),
+                "arm2_state":           {k: v.cpu() for k, v in arm2_model.state_dict().items() if "layer_norm" in k},
+                "arm2_opt_state":       arm2_optimizer.state_dict(),
+                "arm3_state":           {k: v.cpu() for k, v in arm3_model.state_dict().items() if "layer_norm" in k},
+                "arm3_opt_state":       arm3_optimizer.state_dict(),
+                "rng_state":            capture_full_rng_state(),
+                "records_jsonl_lines":  rec_lines_cnt,
+                "window_idx":           win_idx,
+                # D-03 fields (WS-05)
+                "optimizer_policy_id":  "PA-02-Policy-B-warm-start",
+                "arm2_model_hash":      _arm2_model_hash,
+                "arm3_model_hash":      _arm3_model_hash,
+                "arm2_optimizer_hash":  _arm2_opt_hash,
+                "arm3_optimizer_hash":  _arm3_opt_hash,
+                "run_id":               run_id,
             }, state_path)
 
             with open(checkpoint_pointer, "w", encoding="utf-8") as pf:
                 json.dump({
                     "completed_window_idx": win_idx,
-                    "state_file": state_filename,
-                    "timestamp_utc": datetime.now(timezone.utc).isoformat()
+                    "state_file":           state_filename,
+                    "timestamp_utc":        datetime.now(timezone.utc).isoformat(),
+                    "run_id":               run_id,
                 }, pf, indent=2)
 
         t_win_elapsed = time.time() - t_win_0
