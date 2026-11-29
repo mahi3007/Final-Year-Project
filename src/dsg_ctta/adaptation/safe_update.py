@@ -187,6 +187,149 @@ def compute_masked_suta_loss(
     return total_loss, l_em, l_mcc
 
 
+def compute_masked_suta_loss_corrected(
+    model: nn.Module,
+    input_values: torch.Tensor,
+    audio_lengths: List[int],
+    temperature: float = 2.5,
+    alpha: float = 0.5,
+    blank_id: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Corrected SUTA adaptation loss (PA-04 / Phase 8 / WS-04).
+
+    Applies a boolean mask that excludes the CTC blank class from the
+    entropy softmax denominator (Approach B). The MCC component retains
+    the full vocabulary (blank included) to preserve inter-class confusion
+    signal from non-blank tokens.
+
+    Key correction vs. compute_masked_suta_loss():
+    -----------------------------------------------
+    The original function computes entropy over all C classes, including
+    the CTC blank class (blank_id = model.config.pad_token_id, typically 0).
+    Entropy minimisation then applies a gradient to z_blank that can drive
+    p_blank → 1.0, collapsing the acoustic model to blank-only predictions.
+
+    This function sets grad(H_entropy, z_blank) = 0 exactly (A-01a) by
+    excluding blank from the softmax denominator of the entropy term.
+    The MCC gradient through z_blank remains nonzero (A-01b) because the
+    full vocabulary is used in the class-confusion matrix.
+
+    Parameters:
+    -----------
+    model       : CTC acoustic model (e.g. Wav2Vec2ForCTC).
+    input_values: Padded batch tensor (B, S).
+    audio_lengths: Raw sample length for each utterance in the batch.
+    temperature : Logit scaling temperature.
+    alpha       : Weight factor between entropy and MCC components. α = 0.5
+                  is the Phase 8 D-02 declared default; do NOT tune using
+                  confirmatory evaluation data or the sealed sentinel.
+    blank_id    : CTC blank token index. If None, read from
+                  model.config.pad_token_id. Validated 0 <= blank_id < C.
+
+    Returns:
+    --------
+    total_loss  : alpha * l_em_nonblank + (1 - alpha) * l_mcc_full
+    l_em_nonblank: Entropy term computed over non-blank classes only.
+    l_mcc_full  : MCC term computed over all C classes (full vocabulary).
+
+    Gradient contract (enforced by this implementation, verifiable via A-01a/A-01b):
+    -----------------------------------------------
+    grad(l_em_nonblank, z_blank) = 0  exactly  (A-01a)
+    grad(total_loss,    z_blank) ≠ 0  in general (A-01b, via l_mcc_full)
+    """
+    outputs = model(input_values)
+    logits = outputs.logits  # (B, T, C)
+    B, T, C = logits.shape
+
+    # --- Resolve and validate blank_id ---
+    if blank_id is None:
+        if hasattr(model, "config") and hasattr(model.config, "pad_token_id"):
+            blank_id = int(model.config.pad_token_id)
+        else:
+            raise ValueError(
+                "blank_id not provided and model.config.pad_token_id is unavailable. "
+                "Pass blank_id explicitly."
+            )
+    if not (0 <= blank_id < C):
+        raise ValueError(
+            f"blank_id={blank_id} is out of range for vocabulary size C={C}. "
+            f"Expected 0 <= blank_id < {C}."
+        )
+
+    # --- Build non-blank boolean vocabulary mask (shape: C,) ---
+    # This mask excludes exactly the blank class from the entropy softmax.
+    # Using a boolean mask (not a slice) so blank_id need not be 0.
+    non_blank_mask = torch.ones(C, dtype=torch.bool, device=logits.device)
+    non_blank_mask[blank_id] = False  # grad(H_entropy, z_blank) = 0 exactly (A-01a)
+
+    # --- Determine valid CTC frame count for each utterance ---
+    if hasattr(model, "_get_feat_extract_output_lengths"):
+        valid_frame_counts = model._get_feat_extract_output_lengths(
+            torch.tensor(audio_lengths, dtype=torch.long, device=logits.device)
+        )
+    else:
+        # Fallback for standard 320x convolutional stride (16 kHz → 50 Hz)
+        valid_frame_counts = [min(T, max(1, (l - 80) // 320)) for l in audio_lengths]
+
+    # --- Build valid acoustic-frame mask (shape: B, T) ---
+    frame_mask = torch.zeros((B, T), dtype=torch.bool, device=logits.device)
+    for b in range(B):
+        count = int(
+            valid_frame_counts[b].item()
+            if isinstance(valid_frame_counts[b], torch.Tensor)
+            else valid_frame_counts[b]
+        )
+        frame_mask[b, :min(count, T)] = True
+
+    # --- Temperature-scaled softmax over ALL C classes ---
+    # Full-vocabulary softmax is computed first; the blank column is then
+    # zeroed in the entropy term only. This keeps the softmax denominator
+    # consistent and isolates the correction to the entropy loss.
+    scaled_logits = logits / temperature
+    probs_full = torch.softmax(scaled_logits, dim=-1)  # (B, T, C), sums to 1.0
+
+    # --- Valid-frame selection ---
+    valid_probs_full = probs_full[frame_mask]  # (N_valid, C)
+    if valid_probs_full.numel() == 0:
+        raise ValueError(
+            "No valid acoustic frames remaining after variable-length padding masking. "
+            "Check audio_lengths and batch composition."
+        )
+
+    # --- 1. Corrected Entropy Minimisation (non-blank classes only) ---
+    # Extract non-blank probabilities. The blank column is excluded from
+    # both the probability vector and the log, so its gradient through
+    # the entropy term is exactly zero (A-01a).
+    valid_probs_nonblank = valid_probs_full[:, non_blank_mask]  # (N_valid, C-1)
+
+    # Re-normalise so the non-blank distribution sums to 1.0 within the
+    # entropy computation. This prevents the entropy from being artificially
+    # low due to the excluded blank mass.
+    nonblank_sum = valid_probs_nonblank.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    valid_probs_nonblank_norm = valid_probs_nonblank / nonblank_sum
+
+    log_probs_nonblank = torch.log(valid_probs_nonblank_norm + 1e-8)
+    entropy_nonblank = -torch.sum(valid_probs_nonblank_norm * log_probs_nonblank, dim=-1)
+    l_em_nonblank = torch.mean(entropy_nonblank)
+
+    # --- 2. MCC over full vocabulary (blank included) ---
+    # The class-confusion matrix uses all C classes. The blank column
+    # contributes a gradient to z_blank through this term (A-01b).
+    class_sums_full = torch.sum(valid_probs_full, dim=0)  # (C,)
+    norm_factor_full = torch.sqrt(
+        class_sums_full.unsqueeze(1) @ class_sums_full.unsqueeze(0) + 1e-8
+    )
+    corr_matrix_full = (valid_probs_full.T @ valid_probs_full) / norm_factor_full
+    diagonal_full = torch.diag(corr_matrix_full)
+    off_diag_sum_full = torch.sum(corr_matrix_full) - torch.sum(diagonal_full)
+    l_mcc_full = off_diag_sum_full / (C * (C - 1) + 1e-8)
+
+    # --- Combine with declared alpha = 0.5 (D-02) ---
+    total_loss = alpha * l_em_nonblank + (1.0 - alpha) * l_mcc_full
+    return total_loss, l_em_nonblank, l_mcc_full
+
+
 def execute_safe_adaptation_transaction(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
