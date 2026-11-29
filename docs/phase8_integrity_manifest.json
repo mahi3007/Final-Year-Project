@@ -1,0 +1,152 @@
+{
+  "schema_version": "1.0",
+  "created_at": "2026-11-29",
+  "phase": "Stage 6M Phase 8 — Controlled Remediation",
+  "implementation_branch": "stage6m-phase8-remediation",
+  "historical_branch": "stage6m-five-stratum-parity",
+  "historical_branch_head": "4bce206",
+  "project_lead_authorization": "G3 granted for WS-01, WS-03, WS-04",
+  "governing_amendment": "AMENDMENT-001",
+
+  "historical_verdict": {
+    "classification": "INCONCLUSIVE",
+    "joint_criterion": "NOT MET",
+    "events": {
+      "A": "FAIL",
+      "B": "PASS",
+      "C": "PASS",
+      "D": "FAIL"
+    },
+    "wers": {
+      "arm1_static_percent": 20.800030,
+      "arm2_ungated_suta_percent": 60.353603,
+      "arm3_dsg_percent": 20.948922
+    },
+    "status": "IMMUTABLE — must not be changed by any Phase 8 commit"
+  },
+
+  "frozen_files": [
+    {
+      "role": "historical_runner",
+      "path": "cloud/kaggle/run_stage6m_cohort3_kaggle_benchmark.py",
+      "size_bytes": 24090,
+      "sha256": "728EFDC613DCBFE639C531F9C673A4F956C9CFB74C181725B59CFCE728FA0ED1",
+      "phase0_recorded_sha256": "728EFDC613DCBFE639C531F9C673A4F956C9CFB74C181725B59CFCE728FA0ED1",
+      "hash_match": true,
+      "note": "Authoritative historical runner. Must not be modified on historical or implementation branch."
+    },
+    {
+      "role": "gate6_offline_scoring_report",
+      "path": "reports/stage6m/stage6m_gate6_offline_scoring_report.json",
+      "size_bytes": 8139,
+      "sha256": "FD6C4EB8F62B3F764F902B159DFB0573E8252713BEF7DB0E8C205E5F25569FEB",
+      "note": "Authoritative source for all four Event definitions (A, B, C, D) and historical WERs."
+    },
+    {
+      "role": "gate6_authorization_record",
+      "path": "reports/stage6m/stage6m_gate6_authorization_record.json",
+      "size_bytes": 2482,
+      "sha256": "7F1A9330402BD7CD19D25E47CE308A39E806F3335E656B1F7142675CD579DF08",
+      "note": "Frozen Gate 6 authorization scope record."
+    },
+    {
+      "role": "gate6_final_evidence_closure",
+      "path": "reports/stage6m/stage6m_gate6_final_evidence_closure_report.json",
+      "size_bytes": 3608,
+      "sha256": "C5C2B278B8F5FEF33262AB5B76BBB155127B40B8F937313FB1F6877BCEA1B2E4",
+      "note": "Frozen final evidence closure report."
+    },
+    {
+      "role": "confirmatory_provenance_jsonl",
+      "path": "checkpoints/stage6m/research_vault/stage6m_confirmatory_provenance.jsonl",
+      "size_bytes": 3280995,
+      "sha256": "BD540863F8AB21759841AD55C01A71F5D99B3AAB85F61F6E50FC91B2C56CAC6A",
+      "note": "Per-window provenance JSONL from historical confirmatory run."
+    }
+  ],
+
+  "archive_discrepancy_investigation": {
+    "status": "RESOLVED — two distinct archives; no corruption",
+    "summary": "Phase 0 record contained the hash of the Gate 5 release archive. Phase 8 kickoff inadvertently computed the hash of the Cohort 3 results output archive. These are different files with different roles. Both hashes are correct for their respective files.",
+    "gate5_release_archive": {
+      "role": "Gate 5 authorized deployment artifact",
+      "path_dist": "dist/kaggle_gate5_release/stage6m_gate5_release_v1.0.tar.gz",
+      "path_releases": "releases/stage6m_gate5_release_v1.0.tar.gz",
+      "size_bytes": 161268,
+      "sha256": "CFA471BE9B2FAA7A67B98826CC1B68C1D92380AECBF229D57889E17D4E47D8B4",
+      "phase0_recorded_sha256": "CFA471BE9B2FAA7A67B98826CC1B68C1D92380AECBF229D57889E17D4E47D8B4",
+      "hash_match": true,
+      "provenance": "Recorded in reports/stage6m/stage6m_gate5_execution_release_freeze.json field archive_sha256",
+      "note": "Both copies are identical. This is the archive Phase 0 recorded."
+    },
+    "cohort3_results_archive": {
+      "role": "Cohort 3 benchmark results output archive",
+      "path_cloud": "cloud/kaggle/gate5_execution_output/stage6m_cohort3_results.tar.gz",
+      "path_results": "results/stage6m_cohort3_results/stage6m_cohort3_results.tar.gz",
+      "size_bytes": 945742,
+      "sha256": "41B8ED58D23B89A9F6E9963B9CB5CF04FCC7413CFFF82069A9EB90CE52A2AB8C",
+      "phase0_recorded_sha256": null,
+      "note": "This is a different file from the Gate 5 release archive. Phase 8 kickoff computed this hash in error when looking for the Gate 5 archive. No corruption. Not a Phase 0 artifact."
+    },
+    "conclusion": "The Gate 5 release archive (cfa471be...) is intact and matches the Phase 0 record exactly. The 41B8ED58 hash refers to an unrelated results output archive. The discrepancy in the Phase 8 kickoff document was a file identification error, not file corruption.",
+    "action_required": "None for release archive integrity. Record this resolution in the manifest for audit trail. The Phase 8 kickoff document must be updated to reflect the resolution."
+  },
+
+  "phase8_decisions": {
+    "D01_PA02_optimizer_policy": {
+      "decision": "POLICY_B_WARM_START",
+      "description": "Each candidate optimizer receives a deep copy of the accepted live optimizer state (moments, step counters, parameter groups, hyperparameters). This is CANDIDATE ISOLATION — not statistical independence.",
+      "requirements": [
+        "Candidate optimizer tensors must use independent storage (no shared references)",
+        "Live optimizer must never be mutated during candidate adaptation",
+        "Rejected candidates must not alter live model or optimizer",
+        "Accepted candidates must promote model and optimizer state atomically",
+        "Model and optimizer checkpoints must represent the same accepted state",
+        "Interrupted promotion must fail safely — no partial state"
+      ]
+    },
+    "D02_loss_weighting": {
+      "decision": "RETAIN_ALPHA_0_5",
+      "formulation": "L_SUTA = 0.5 * L_entropy_nonblank + 0.5 * L_MCC_full_vocabulary",
+      "requirements": [
+        "Record individual loss magnitudes per window",
+        "Record gradient norms attributable to each term",
+        "Do NOT tune alpha using confirmatory data or sealed sentinel",
+        "Any future pilot calibration must use independent development data and be pre-documented"
+      ]
+    },
+    "D03_checkpoint_persistence": {
+      "decision": "SAVE_AND_RESTORE_OPTIMIZER_STATE",
+      "fields_to_persist": [
+        "model_state_dict",
+        "adamw_first_moments",
+        "adamw_second_moments",
+        "optimizer_step_counters",
+        "parameter_group_configuration",
+        "optimizer_hyperparameters",
+        "optimizer_policy_id",
+        "model_hash",
+        "optimizer_state_hash"
+      ],
+      "requirement": "Saved model and optimizer must represent the same accepted candidate state at every checkpoint"
+    }
+  },
+
+  "g3_authorization_scope": {
+    "WS-01": "GRANTED — branch creation and integrity manifest",
+    "WS-03": "GRANTED — numerical safety wiring in runner (implementation branch only)",
+    "WS-04": "GRANTED — add compute_masked_suta_loss_corrected() to safe_update.py",
+    "WS-05": "NOT YET GRANTED — requires separate technical design review under Policy B",
+    "WS-06": "NOT YET GRANTED — depends on WS-03 and WS-05",
+    "WS-07": "NOT YET GRANTED — depends on WS-01 through WS-06",
+    "WS-02": "BLOCKED — G1 institutional ethics + G4 preregistration required",
+    "ES-01": "PROHIBITED — G1 + G4 + 13 test criteria + WS-02 required"
+  },
+
+  "governance": {
+    "G1_institutional_ethics": "PENDING — required before WS-02 and ES-01",
+    "G2_supervisor": "VOLUNTARY per AMENDMENT-001 — not a prerequisite",
+    "G3_project_lead": "Active — dissertation author",
+    "G4_preregistration": "Required before WS-02 and ES-01"
+  }
+}
