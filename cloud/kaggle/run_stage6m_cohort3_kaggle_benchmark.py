@@ -33,6 +33,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import random
 import sys
 import time
@@ -46,6 +47,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import transformers
 from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -73,6 +75,8 @@ EXPECTED_FINAL_MANIFEST_SHA256 = "171815faab962073b7d446bc6d755602c948386f624378
 EXPECTED_ONLINE_MANIFEST_SHA256 = "0f1cca979a0b7c9872ce576df97a3db48c84358db3b4f287aa77d76a779751a1"
 EXPECTED_LEDGER_SHA256 = "b242282ef1586219885f475fba0d1de117e7b68289ca9a42e36378cac638a0c5"
 MODEL_ID = "facebook/wav2vec2-base-960h"
+PINNED_HF_REVISION = "22aad52d435eb6dbaf354bdad9b0da84ce7d6156"
+ALLOWED_MISSING_MODEL_KEYS = frozenset({"wav2vec2.masked_spec_embed"})
 REGISTERED_SEED = 20261101
 WINDOW_SIZE_K = 4
 # WS-05 (Phase 8): Sentinel inference batch size for 1,500-clip full panel evaluation.
@@ -326,6 +330,20 @@ def setup_suta_optimizer(model: nn.Module, lr: float = 1e-4) -> torch.optim.Opti
     return torch.optim.AdamW(adapt_params, lr=lr, eps=1e-8, weight_decay=0.0)
 
 
+def _assert_eval_mode(model: nn.Module, context_label: str) -> None:
+    """Fail-closed guard verifying inference and SUTA paths remain strictly in eval() mode."""
+    if bool(getattr(model, "training", False)):
+        raise WS06IntegrityError(
+            f"Stage 6M invariant violated: {context_label} model is in training=True mode; "
+            f"eval() mode is mandatory to freeze dropout and masked_spec_embed time-masking."
+        )
+    for mod_name, mod in model.named_modules():
+        if bool(getattr(mod, "training", False)):
+            raise WS06IntegrityError(
+                f"Stage 6M invariant violated: {context_label} submodule '{mod_name}' is in training=True mode."
+            )
+
+
 def batch_transcribe(
     model: nn.Module,
     processor: Wav2Vec2Processor,
@@ -333,6 +351,7 @@ def batch_transcribe(
     device: torch.device
 ) -> List[str]:
     """Batched forward pass and CTC greedy decoding."""
+    _assert_eval_mode(model, "batch_transcribe")
     inputs = processor(waveforms, sampling_rate=16000, return_tensors="pt", padding=True)
     input_values = inputs.input_values.to(device)
     with torch.no_grad():
@@ -353,6 +372,7 @@ def compute_sentinel_errors(
     Computes per-utterance edit-distance errors (S+D+I) over the canonical eligible_recs
     panel in batched order matching eligible_recs 1-to-1.
     """
+    _assert_eval_mode(model, "compute_sentinel_errors")
     if len(eligible_recs) != len(eligible_waves):
         raise ValueError(
             f"Sentinel record/waveform length mismatch: {len(eligible_recs)} != {len(eligible_waves)}"
@@ -748,6 +768,73 @@ def _capture_hash_or_marker(hash_fn: Any, target_obj: Any) -> Tuple[str, Optiona
         return f"{HASH_FAILURE_PREFIX}{msg}", exc
 
 
+def _resolve_git_toplevel(cwd: Optional[Path] = None) -> Optional[Path]:
+    """Returns the Git working-tree root directory if cwd is inside a Git checkout, else None."""
+    target_cwd = cwd or PROJECT_ROOT
+    try:
+        top = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(target_cwd),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if top:
+            return Path(top)
+    except Exception:
+        pass
+    if (PROJECT_ROOT / ".git").exists():
+        return PROJECT_ROOT
+    return None
+
+
+def _is_path_inside_root(candidate: Path, root: Path) -> bool:
+    """Checks both lexical/normalized and symlink-resolved containment inside root."""
+    cand_variants = (
+        Path(os.path.normcase(os.path.abspath(str(candidate)))),
+        Path(os.path.normcase(os.path.realpath(str(candidate)))),
+    )
+    root_variants = (
+        Path(os.path.normcase(os.path.abspath(str(root)))),
+        Path(os.path.normcase(os.path.realpath(str(root)))),
+    )
+    for cand_var in cand_variants:
+        for root_var in root_variants:
+            if cand_var == root_var or cand_var.is_relative_to(root_var):
+                return True
+    return False
+
+
+def validate_external_run_directories(
+    output_dir: Path,
+    checkpoint_dir: Path,
+    repo_root: Optional[Path] = None,
+) -> None:
+    """
+    Fails closed when output_dir or checkpoint_dir resolves inside the Git working tree,
+    preventing run artifacts from flipping untracked git-status provenance across resumes.
+    """
+    resolved_root = repo_root if repo_root is not None else _resolve_git_toplevel()
+    if resolved_root is None:
+        return
+    for label, target_dir in (("output_dir", output_dir), ("checkpoint_dir", checkpoint_dir)):
+        if _is_path_inside_root(target_dir, resolved_root):
+            raise WS06IntegrityError(
+                f"Unsafe {label}={target_dir!s}: run artifacts must reside outside the Git working tree "
+                f"({resolved_root!s}) so git status --porcelain remains invariant across resumes."
+            )
+
+
+def _is_wal_prepared_for_window(wal_path: Path, win_idx: int) -> bool:
+    """Returns True if txn_wal.json already records a durable PREPARED state for win_idx."""
+    if not wal_path.exists():
+        return False
+    try:
+        wal_data = json.loads(wal_path.read_text(encoding="utf-8"))
+        return wal_data.get("wal_state") == "PREPARED" and wal_data.get("window_idx") == win_idx
+    except Exception:
+        return False
+
+
 def _resolve_git_provenance() -> Tuple[str, str, Optional[bool]]:
     try:
         commit = subprocess.check_output(
@@ -777,6 +864,39 @@ def _compute_package_tree_sha256(pkg_dir: Path) -> str:
     return h.hexdigest()
 
 
+def compute_processor_fingerprint(processor: Any) -> str:
+    """Computes a deterministic SHA-256 fingerprint across semantic processor/tokenizer config & vocab."""
+    feature_extractor = getattr(processor, "feature_extractor", None)
+    tokenizer = getattr(processor, "tokenizer", None)
+    if feature_extractor is None or tokenizer is None:
+        raise WS06IntegrityError(
+            "Processor missing required 'feature_extractor' or 'tokenizer' attribute for provenance hashing."
+        )
+    if not hasattr(feature_extractor, "to_dict") or not hasattr(tokenizer, "get_vocab"):
+        raise WS06IntegrityError(
+            "Processor feature_extractor/tokenizer missing required serialization methods."
+        )
+
+    exclude_keys = {"name_or_path", "local_files_only", "is_local", "tokenizer_file"}
+    fe_cfg = {k: v for k, v in feature_extractor.to_dict().items() if k not in exclude_keys}
+    vocab = tokenizer.get_vocab()
+    if not isinstance(vocab, dict) or not vocab:
+        raise WS06IntegrityError("Processor tokenizer vocabulary is empty or invalid.")
+    raw_tok_init = dict(getattr(tokenizer, "init_kwargs", {}) or {})
+    tok_cfg = {
+        k: (v if isinstance(v, (bool, int, float, type(None), str, list, dict)) else str(v))
+        for k, v in raw_tok_init.items()
+        if k not in exclude_keys
+    }
+    payload = {
+        "feature_extractor": fe_cfg,
+        "tokenizer_config": tok_cfg,
+        "tokenizer_vocab": vocab,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def collect_reproducibility_metadata(
     manifest_sha256: str,
     ledger_sha256: str,
@@ -785,14 +905,34 @@ def collect_reproducibility_metadata(
     lr: float = 1e-4,
     suta_temperature: float = 2.5,
     suta_alpha: float = 0.5,
+    device_type: Optional[str] = None,
+    hf_revision: str = PINNED_HF_REVISION,
+    hf_model_commit_hash: Optional[str] = None,
+    processor: Optional[Any] = None,
+    hf_processor_hash: Optional[str] = None,
 ) -> Dict[str, Any]:
     commit, branch, dirty = _resolve_git_provenance()
     runner_sha256 = compute_sha256(Path(__file__).resolve())
     dsg_ctta_tree_sha256 = _compute_package_tree_sha256(PROJECT_ROOT / "src" / "dsg_ctta")
+    resolved_device_type = str(device_type or ("cuda" if torch.cuda.is_available() else "cpu"))
+    resolved_hf_commit = str(hf_model_commit_hash or hf_revision)
+    if processor is not None:
+        resolved_proc_hash = compute_processor_fingerprint(processor)
+        if hf_processor_hash is not None and hf_processor_hash != resolved_proc_hash:
+            raise WS06IntegrityError(
+                f"Explicit hf_processor_hash disagrees with loaded processor fingerprint: "
+                f"{hf_processor_hash} != {resolved_proc_hash}"
+            )
+    elif hf_processor_hash:
+        resolved_proc_hash = str(hf_processor_hash)
+    else:
+        raise ValueError("Either 'processor' or non-empty 'hf_processor_hash' is required for provenance metadata.")
+
     config_payload = {
         "protocol_version": PROTOCOL_VERSION,
         "audit_schema_version": AUDIT_SCHEMA_VERSION,
         "model_id": MODEL_ID,
+        "hf_revision": hf_revision,
         "registered_seed": REGISTERED_SEED,
         "window_size_k": WINDOW_SIZE_K,
         "num_windows": num_windows,
@@ -812,6 +952,7 @@ def collect_reproducibility_metadata(
         "ledger_sha256": ledger_sha256,
     }
     config_hash = hashlib.sha256(json.dumps(config_payload, sort_keys=True).encode("utf-8")).hexdigest()
+    cuda_ver = str(torch.version.cuda) if getattr(torch.version, "cuda", None) else "NONE"
     return {
         "protocol_version": PROTOCOL_VERSION,
         "optimizer_policy_id": OPTIMIZER_POLICY_ID,
@@ -823,6 +964,14 @@ def collect_reproducibility_metadata(
         "config_hash": config_hash,
         "dataset_manifest_hash": manifest_sha256,
         "ledger_sha256": ledger_sha256,
+        "python_version": platform.python_version(),
+        "torch_version": torch.__version__,
+        "transformers_version": transformers.__version__,
+        "numpy_version": np.__version__,
+        "cuda_version": cuda_ver,
+        "device_type": resolved_device_type,
+        "hf_model_commit_hash": resolved_hf_commit,
+        "hf_processor_hash": resolved_proc_hash,
     }
 
 
@@ -840,6 +989,14 @@ def verify_reproducibility_metadata(
         "config_hash",
         "dataset_manifest_hash",
         "ledger_sha256",
+        "python_version",
+        "torch_version",
+        "transformers_version",
+        "numpy_version",
+        "cuda_version",
+        "device_type",
+        "hf_model_commit_hash",
+        "hf_processor_hash",
     )
     for k in always_keys:
         if expected_meta.get(k) != actual_meta.get(k) or not expected_meta.get(k):
@@ -1869,6 +2026,12 @@ def _verify_and_restore_pt_payload(
 
     _assert_model_and_optimizer_finite(arm2_model, arm2_optimizer, "Arm 2 (resumed)")
     _assert_model_and_optimizer_finite(arm3_model, arm3_optimizer, "Arm 3 (resumed)")
+    arm1_model.eval()
+    arm2_model.eval()
+    arm3_model.eval()
+    _assert_eval_mode(arm1_model, "Arm 1 (resumed)")
+    _assert_eval_mode(arm2_model, "Arm 2 (resumed)")
+    _assert_eval_mode(arm3_model, "Arm 3 (resumed)")
 
     hash_checks = [
         ("arm2_model_hash", compute_model_parameter_hash(arm2_model), saved_state["arm2_model_hash"]),
@@ -2045,8 +2208,9 @@ def reconcile_and_recover(
     committed_win = ckpt_info["completed_window_idx"]
     run_id = ckpt_info["run_id"]
     active_slot = ckpt_info["state_file"]
-    if ckpt_info.get("reproducibility_metadata") is not None:
-        verify_reproducibility_metadata(ckpt_info["reproducibility_metadata"], expected_repro_meta, "checkpoint_latest.json")
+    verify_reproducibility_metadata(
+        ckpt_info.get("reproducibility_metadata"), expected_repro_meta, "checkpoint_latest.json"
+    )
 
     # Phase B: Verify exact byte size and SHA-256 of both JSONLs against checkpoint_latest.json
     for label, jpath, bytes_key, sha_key, lines_key in (
@@ -2097,6 +2261,11 @@ def reconcile_and_recover(
         raise AuditChainIntegrityError(
             "Committed frontier slot Arm 3 optimizer hash disagrees with last audit record after-hash"
         )
+    verify_reproducibility_metadata(
+        saved_state.get("reproducibility_metadata"),
+        expected_repro_meta,
+        f"frontier slot {active_slot}",
+    )
 
     # Phase E: U-06 Option A gate-error halt enforcement (distinct from RUN_HALTED_CORRUPTION.lock)
     if gate_halt_path.exists():
@@ -2208,7 +2377,10 @@ def _run_arm2_window_update(
             f"Arm 2 pre-adaptation hash capture failed at window {win_idx}: {arm2_m_before}, {arm2_o_before}"
         )
 
+    _assert_eval_mode(arm2_model, f"Arm 2 live (window {win_idx})")
     arm2_cand_model, arm2_cand_opt = arm2_manager.create_candidate()
+    arm2_cand_model.eval()
+    _assert_eval_mode(arm2_cand_model, f"Arm 2 candidate SUTA (window {win_idx})")
     arm2_result = arm2_manager.execute_candidate_transaction(
         candidate_model=arm2_cand_model,
         candidate_optimizer=arm2_cand_opt,
@@ -2306,10 +2478,12 @@ def _run_arm3_window_update(
     and atomic promotion/discard. Never uses loop `continue`; populates
     `window_audit` for every outcome and quarantines immediately on fatal rollback.
     """
+    _assert_eval_mode(arm3_model, f"Arm 3 live (window {win_idx})")
     hash_before_adapt = arm3_manager.get_live_model_hash()
     opt_hash_before_adapt = arm3_manager.get_live_optimizer_hash()
     candidate_arm3, cand_optimizer = arm3_manager.create_candidate()
     candidate_arm3.eval()
+    _assert_eval_mode(candidate_arm3, f"Arm 3 candidate SUTA (window {win_idx})")
 
     arm3_result = arm3_manager.execute_candidate_transaction(
         candidate_model=candidate_arm3,
@@ -2469,6 +2643,96 @@ def _run_arm3_window_update(
     )
 
 
+def initialize_frozen_and_adapted_arms(
+    device: torch.device,
+    model_id: str = MODEL_ID,
+    revision: str = PINNED_HF_REVISION,
+    lr: float = 1e-4,
+    local_files_only: bool = False,
+) -> Tuple[Any, nn.Module, nn.Module, torch.optim.Optimizer, nn.Module, torch.optim.Optimizer, str]:
+    """
+    Loads the frozen base model once at an immutable revision, enforces clean loading_info
+    with deterministic zero-initialization for missing unused wav2vec2.masked_spec_embed,
+    clones Arm 2 and Arm 3 via copy.deepcopy(), and verifies H1 == H2 == H3 in eval() mode.
+    """
+    processor = Wav2Vec2Processor.from_pretrained(
+        model_id,
+        revision=revision,
+        local_files_only=local_files_only,
+    )
+    loaded = Wav2Vec2ForCTC.from_pretrained(
+        model_id,
+        revision=revision,
+        local_files_only=local_files_only,
+        output_loading_info=True,
+    )
+    if not (isinstance(loaded, tuple) and len(loaded) == 2 and isinstance(loaded[1], dict)):
+        raise WS06IntegrityError(
+            "Wav2Vec2ForCTC.from_pretrained(..., output_loading_info=True) did not return (model, loading_info)."
+        )
+    arm1_model, loading_info = loaded
+
+    missing_keys = set(loading_info.get("missing_keys") or ())
+    unexpected_keys = set(loading_info.get("unexpected_keys") or ())
+    mismatched_keys = set(loading_info.get("mismatched_keys") or ())
+    error_msgs = list(loading_info.get("error_msgs") or ())
+    disallowed_missing = missing_keys - set(ALLOWED_MISSING_MODEL_KEYS)
+    if disallowed_missing or unexpected_keys or mismatched_keys or error_msgs:
+        raise WS06IntegrityError(
+            f"Unexpected checkpoint loading report for {model_id}@{revision}: "
+            f"disallowed_missing={sorted(disallowed_missing)}, unexpected={sorted(unexpected_keys)}, "
+            f"mismatched={sorted(mismatched_keys)}, errors={error_msgs}"
+        )
+
+    param_map = dict(arm1_model.named_parameters())
+    if "wav2vec2.masked_spec_embed" in missing_keys and "wav2vec2.masked_spec_embed" not in param_map:
+        raise WS06IntegrityError(
+            "loading_info reported missing 'wav2vec2.masked_spec_embed', but parameter is absent from model."
+        )
+    if "wav2vec2.masked_spec_embed" in param_map:
+        # Safe in Stage 6M because inference and SUTA both run strictly in eval() mode.
+        with torch.no_grad():
+            param_map["wav2vec2.masked_spec_embed"].zero_()
+        param_map["wav2vec2.masked_spec_embed"].requires_grad = False
+
+    arm1_model = arm1_model.to(device)
+    arm1_model.eval()
+    for p in arm1_model.parameters():
+        p.requires_grad = False
+    _assert_eval_mode(arm1_model, "Arm 1 initialization")
+
+    resolved_commit = getattr(getattr(arm1_model, "config", None), "_commit_hash", None)
+    if resolved_commit is not None and resolved_commit != revision:
+        raise WS06IntegrityError(
+            f"Loaded model commit hash {resolved_commit!r} does not match pinned revision {revision!r}."
+        )
+    hf_model_commit_hash = str(resolved_commit or revision)
+
+    arm2_model = copy.deepcopy(arm1_model).to(device)
+    arm2_model.eval()
+    arm2_optimizer = setup_suta_optimizer(arm2_model, lr=lr)
+    _assert_eval_mode(arm2_model, "Arm 2 initialization")
+
+    arm3_model = copy.deepcopy(arm1_model).to(device)
+    arm3_model.eval()
+    arm3_optimizer = setup_suta_optimizer(arm3_model, lr=lr)
+    _assert_eval_mode(arm3_model, "Arm 3 initialization")
+
+    for arm_lbl, arm_mod in (("Arm 2", arm2_model), ("Arm 3", arm3_model)):
+        arm_params = dict(arm_mod.named_parameters())
+        if "wav2vec2.masked_spec_embed" in arm_params and arm_params["wav2vec2.masked_spec_embed"].requires_grad:
+            raise WS06IntegrityError(f"{arm_lbl} wav2vec2.masked_spec_embed must keep requires_grad=False.")
+
+    h1 = compute_model_parameter_hash(arm1_model)
+    h2 = compute_model_parameter_hash(arm2_model)
+    h3 = compute_model_parameter_hash(arm3_model)
+    if h1 != h2 or h1 != h3:
+        raise WS06IntegrityError(
+            f"Pre-Window-0 initial arm hashes diverged after cloning: arm1={h1}, arm2={h2}, arm3={h3}"
+        )
+    return processor, arm1_model, arm2_model, arm2_optimizer, arm3_model, arm3_optimizer, hf_model_commit_hash
+
+
 def run_cohort3_benchmark(
     manifest_path: Path,
     ledger_path: Path,
@@ -2478,6 +2742,7 @@ def run_cohort3_benchmark(
     checkpoint_interval: int = 50,
     resume: bool = True,
     authorize_gate_error_resume: bool = False,
+    local_files_only: bool = False,
 ) -> Dict[str, Any]:
     print("=" * 80)
     print("STAGE 6M COHORT 3 CONFIRMATORY STREAMING BENCHMARK (KAGGLE GPU)")
@@ -2504,6 +2769,9 @@ def run_cohort3_benchmark(
             print(f"  Secondary GPU:   {sec_name} (cuda:1, {sec_vram:.2f} GB) [Discrete memory space]")
     else:
         print("  [WARNING] Running on CPU! Execution will proceed but will be slower.")
+
+    # Fail closed if run directories resolve inside a tracked Git working tree (FINDING-WS07-04).
+    validate_external_run_directories(output_dir=output_dir, checkpoint_dir=checkpoint_dir)
 
     # 2. Cryptographic Manifest & Ledger Verification
     print("\n[Step 2] Verifying Cryptographic Digests of Input Benchmark...")
@@ -2568,23 +2836,21 @@ def run_cohort3_benchmark(
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
 
-    processor = Wav2Vec2Processor.from_pretrained(MODEL_ID)
-
-    # Arm 1: Static unadapted model
-    arm1_model = Wav2Vec2ForCTC.from_pretrained(MODEL_ID).to(device)
-    arm1_model.eval()
-    for p in arm1_model.parameters():
-        p.requires_grad = False
-
-    # Arm 2: Ungated continuous adaptation model (eval mode freezes dropout & time-masking)
-    arm2_model = Wav2Vec2ForCTC.from_pretrained(MODEL_ID).to(device)
-    arm2_model.eval()
-    arm2_optimizer = setup_suta_optimizer(arm2_model, lr=1e-4)
-
-    # Arm 3: DSG Gate-controlled model (eval mode freezes dropout & time-masking)
-    arm3_model = Wav2Vec2ForCTC.from_pretrained(MODEL_ID).to(device)
-    arm3_model.eval()
-    arm3_optimizer = setup_suta_optimizer(arm3_model, lr=1e-4)
+    (
+        processor,
+        arm1_model,
+        arm2_model,
+        arm2_optimizer,
+        arm3_model,
+        arm3_optimizer,
+        resolved_hf_commit_hash,
+    ) = initialize_frozen_and_adapted_arms(
+        device=device,
+        model_id=MODEL_ID,
+        revision=PINNED_HF_REVISION,
+        lr=1e-4,
+        local_files_only=local_files_only,
+    )
 
     init_hash = compute_model_parameter_hash(arm1_model)
     print(f"  Initial Frozen Model Parameter Hash: {init_hash}")
@@ -2622,6 +2888,10 @@ def run_cohort3_benchmark(
         ledger_sha256=l_hash,
         num_windows=num_windows,
         num_updates=num_updates,
+        device_type=device.type,
+        hf_revision=PINNED_HF_REVISION,
+        hf_model_commit_hash=resolved_hf_commit_hash,
+        processor=processor,
     )
 
     start_window_idx = 0
@@ -2721,6 +2991,7 @@ def run_cohort3_benchmark(
     # WS-05 (Phase 8): Live-error cache keyed to (live_model_hash, sentinel_manifest_hash, inference_config_hash, training_mode).
     _sentinel_inference_config = {
         "model_id": MODEL_ID,
+        "hf_revision": PINNED_HF_REVISION,
         "sampling_rate": 16000,
         "padding": True,
         "decoding": "ctc_greedy_argmax",
@@ -2906,26 +3177,38 @@ def run_cohort3_benchmark(
             _finalize_uncommitted_incident(unexp_exc, "uncommitted_unexpected")
             raise
 
-        active_slot, _ = commit_and_handle_window_outcome(
-            checkpoint_dir=checkpoint_dir,
-            checkpoint_pointer=checkpoint_pointer,
-            records_jsonl=records_jsonl,
-            audit_jsonl=audit_jsonl,
-            win_idx=win_idx,
-            num_windows=num_windows,
-            checkpoint_interval=checkpoint_interval,
-            run_id=run_id,
-            active_slot=active_slot,
-            arm1_model=arm1_model,
-            arm2_model=arm2_model,
-            arm2_optimizer=arm2_optimizer,
-            arm3_model=arm3_model,
-            arm3_optimizer=arm3_optimizer,
-            pending_stream_payload_utf8=pending_stream_payload_utf8,
-            audit_record=audit_rec,
-            reproducibility_metadata=repro_meta,
-            sentinel_panel_summary=sentinel_panel_summary,
-        )
+        try:
+            active_slot, _ = commit_and_handle_window_outcome(
+                checkpoint_dir=checkpoint_dir,
+                checkpoint_pointer=checkpoint_pointer,
+                records_jsonl=records_jsonl,
+                audit_jsonl=audit_jsonl,
+                win_idx=win_idx,
+                num_windows=num_windows,
+                checkpoint_interval=checkpoint_interval,
+                run_id=run_id,
+                active_slot=active_slot,
+                arm1_model=arm1_model,
+                arm2_model=arm2_model,
+                arm2_optimizer=arm2_optimizer,
+                arm3_model=arm3_model,
+                arm3_optimizer=arm3_optimizer,
+                pending_stream_payload_utf8=pending_stream_payload_utf8,
+                audit_record=audit_rec,
+                reproducibility_metadata=repro_meta,
+                sentinel_panel_summary=sentinel_panel_summary,
+            )
+        except RecoverableGateErrorHalt:
+            # U-06 Option A window commit + RUN_HALTED_GATE_ERROR are already durable; preserve exact propagation.
+            raise
+        except HashCaptureError as h_exc:
+            if not _is_wal_prepared_for_window(checkpoint_dir / WAL_FILENAME, win_idx):
+                _finalize_uncommitted_incident(h_exc, "uncommitted_hash_failure")
+            raise
+        except Exception as commit_exc:
+            if not _is_wal_prepared_for_window(checkpoint_dir / WAL_FILENAME, win_idx):
+                _finalize_uncommitted_incident(commit_exc, "uncommitted_unexpected")
+            raise
 
         t_win_elapsed = time.time() - t_win_0
         if (win_idx + 1) % 25 == 0 or win_idx == num_windows - 1:

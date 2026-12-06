@@ -62,7 +62,11 @@ class TinyWav2Vec2CTC(nn.Module):
         self.conv = nn.Conv1d(1, hidden, kernel_size=10, stride=5)
         self.layer_norm = nn.LayerNorm(hidden)
         self.lm_head = nn.Linear(hidden, vocab_size)
-        self.config = type("Cfg", (), {"pad_token_id": 0})()
+        self.config = type(
+            "Cfg",
+            (),
+            {"pad_token_id": 0, "_commit_hash": runner.PINNED_HF_REVISION},
+        )()
 
     def _get_feat_extract_output_lengths(self, input_lengths: torch.Tensor) -> torch.Tensor:
         return torch.clamp((input_lengths - 10) // 5 + 1, min=1)
@@ -86,7 +90,38 @@ class TinyBatchInputs:
         raise AttributeError(name)
 
 
+class _TinyFeatureExtractor:
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "feature_extractor_type": "TinyFeatureExtractor",
+            "feature_size": 1,
+            "sampling_rate": 16000,
+            "padding_value": 0.0,
+            "padding_side": "right",
+            "return_attention_mask": False,
+            "do_normalize": True,
+        }
+
+
+class _TinyTokenizer:
+    init_kwargs = {
+        "bos_token": "<s>",
+        "eos_token": "</s>",
+        "unk_token": "<unk>",
+        "pad_token": "<pad>",
+        "word_delimiter_token": "|",
+        "do_lower_case": False,
+    }
+
+    def get_vocab(self) -> Dict[str, int]:
+        return {"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3, "|": 4, "A": 5, "D": 6, "U": 7, "M": 8, "Y": 9, "H": 10, "P": 11}
+
+
 class TinyProcessor:
+    def __init__(self) -> None:
+        self.feature_extractor = _TinyFeatureExtractor()
+        self.tokenizer = _TinyTokenizer()
+
     def __call__(
         self,
         waveforms: List[np.ndarray],
@@ -249,6 +284,10 @@ def seed_committed_prefix(
         ledger_sha256=l_sha,
         num_windows=num_windows,
         num_updates=num_updates,
+        device_type="cpu",
+        hf_revision=runner.PINNED_HF_REVISION,
+        hf_model_commit_hash=runner.PINNED_HF_REVISION,
+        processor=TinyProcessor(),
     )
 
     records_jsonl = out_dir / "prequential_stream_records.jsonl"
@@ -378,24 +417,13 @@ def _install_runner_test_shims(
     fault_spec: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
-    Replaces external I/O / HuggingFace weights ONLY cleanly in-memory for the child
-    process while preserving 100% of runner WAL, checkpoint, audit, gate, and ACM logic.
+    Replaces external I/O (and optionally synthetic weights when use_real_model=False)
+    cleanly in-memory for the child process while preserving 100% of runner WAL,
+    checkpoint, audit, gate, initialization, and ACM logic.
     """
     runner.EXPECTED_ONLINE_MANIFEST_SHA256 = m_sha
     runner.EXPECTED_LEDGER_SHA256 = l_sha
-
-    base_toy = TinyWav2Vec2CTC().eval()
-    proc = TinyProcessor()
-    runner.Wav2Vec2ForCTC = type(
-        "FakeModelCls",
-        (),
-        {"from_pretrained": staticmethod(lambda _id: copy.deepcopy(base_toy))},
-    )
-    runner.Wav2Vec2Processor = type(
-        "FakeProcCls",
-        (),
-        {"from_pretrained": staticmethod(lambda _id: proc)},
-    )
+    use_real_model = bool(fault_spec.get("use_real_model", False))
 
     state: Dict[str, Any] = {
         "active_win_idx": None,
@@ -404,59 +432,93 @@ def _install_runner_test_shims(
         "arm2_steps_executed": [],
     }
 
+    if not use_real_model:
+        base_toy = TinyWav2Vec2CTC().eval()
+        proc = TinyProcessor()
+
+        def _fake_model_from_pretrained(_id, *args, **kwargs):
+            mod = copy.deepcopy(base_toy)
+            if kwargs.get("output_loading_info"):
+                return mod, {"missing_keys": set(), "unexpected_keys": set(), "mismatched_keys": set(), "error_msgs": []}
+            return mod
+
+        def _fake_proc_from_pretrained(_id, *args, **kwargs):
+            return proc
+
+        runner.Wav2Vec2ForCTC = type(
+            "FakeModelCls",
+            (),
+            {"from_pretrained": staticmethod(_fake_model_from_pretrained)},
+        )
+        runner.Wav2Vec2Processor = type(
+            "FakeProcCls",
+            (),
+            {"from_pretrained": staticmethod(_fake_proc_from_pretrained)},
+        )
+
     def fake_load_audio(clip_path: Path, target_sr: int = 16000) -> Tuple[np.ndarray, int]:
         rec_id = clip_path.stem
         if rec_id.startswith("erec_"):
             clip_idx = int(rec_id.split("_")[1])
             state["active_win_idx"] = clip_idx // runner.WINDOW_SIZE_K
+            if use_real_model:
+                t = np.linspace(0.0, 0.1, 1600, dtype=np.float32)
+                freq = 180.0 + float((clip_idx % 19) * 11)
+                return (0.15 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32), target_sr
+        elif use_real_model:
+            t = np.linspace(0.0, 0.025, 400, dtype=np.float32)
+            digest = int(hashlib.sha256(rec_id.encode("utf-8")).hexdigest()[:4], 16)
+            return (0.10 * np.cos(2.0 * np.pi * (120.0 + float(digest % 29) * 5.0) * t)).astype(np.float32), target_sr
         return _encode_rec_id_waveform(rec_id), target_sr
 
     runner.load_and_resample_audio = fake_load_audio
 
-    def fake_batch_transcribe(model: nn.Module, _proc: Any, waveforms: List[np.ndarray], _dev: Any) -> List[str]:
-        if not waveforms:
-            return []
-        w0 = float(waveforms[0][0])
-        model_hash = compute_model_parameter_hash(model)
-        # Stream clip waveforms encode positive win_idx + 1.0
-        if w0 >= 1.0:
-            win_idx = int(round(w0)) - 1
-            state["active_win_idx"] = win_idx
-            return [f"STREAM_W{win_idx}_K{k}_{model_hash[:8]}" for k in range(len(waveforms))]
+    if not use_real_model:
+        def fake_batch_transcribe(model: nn.Module, _proc: Any, waveforms: List[np.ndarray], _dev: Any) -> List[str]:
+            runner._assert_eval_mode(model, "fake_batch_transcribe")
+            if not waveforms:
+                return []
+            w0 = float(waveforms[0][0])
+            model_hash = compute_model_parameter_hash(model)
+            # Stream clip waveforms encode positive win_idx + 1.0
+            if w0 >= 1.0:
+                win_idx = int(round(w0)) - 1
+                state["active_win_idx"] = win_idx
+                return [f"STREAM_W{win_idx}_K{k}_{model_hash[:8]}" for k in range(len(waveforms))]
 
-        # Sentinel panel waveforms encode negative stratum id (-1..-5)
-        strata_inv = {-1: "australia", -2: "canada", -3: "england", -4: "south_asian", -5: "us"}
-        eval_win = state["active_win_idx"]
-        is_live = (state["live_arm3_ref"] is model) or (model_hash == initial_arm3_hash)
-        # Note: if candidate didn't diverge or at win 4120 promote check, distinguish by identity
-        if state["live_arm3_ref"] is not None:
-            is_live = model is state["live_arm3_ref"]
+            # Sentinel panel waveforms encode negative stratum id (-1..-5)
+            strata_inv = {-1: "australia", -2: "canada", -3: "england", -4: "south_asian", -5: "us"}
+            eval_win = state["active_win_idx"]
+            is_live = (state["live_arm3_ref"] is model) or (model_hash == initial_arm3_hash)
+            # Note: if candidate didn't diverge or at win 4120 promote check, distinguish by identity
+            if state["live_arm3_ref"] is not None:
+                is_live = model is state["live_arm3_ref"]
 
-        hyps = []
-        for w in waveforms:
-            s_code = strata_inv.get(int(round(float(w[0]))), "england")
-            if is_live:
-                if model_hash == initial_arm3_hash:
-                    # Pre-promotion live errors: aus=20%(4), mid=40%(8), us=70%(14) -> D = 50pp
-                    if s_code == "australia":
-                        hyps.append(_make_hyp_with_subs(4))
-                    elif s_code == "us":
-                        hyps.append(_make_hyp_with_subs(14))
+            hyps = []
+            for w in waveforms:
+                s_code = strata_inv.get(int(round(float(w[0]))), "england")
+                if is_live:
+                    if model_hash == initial_arm3_hash:
+                        # Pre-promotion live errors: aus=20%(4), mid=40%(8), us=70%(14) -> D = 50pp
+                        if s_code == "australia":
+                            hyps.append(_make_hyp_with_subs(4))
+                        elif s_code == "us":
+                            hyps.append(_make_hyp_with_subs(14))
+                        else:
+                            hyps.append(_make_hyp_with_subs(8))
                     else:
-                        hyps.append(_make_hyp_with_subs(8))
+                        # Post-4120 promoted live errors: uniform 10%(2)
+                        hyps.append(_make_hyp_with_subs(2))
                 else:
-                    # Post-4120 promoted live errors: uniform 10%(2)
-                    hyps.append(_make_hyp_with_subs(2))
-            else:
-                if eval_win == WINDOW_4120_ACCEPT:
-                    # Window 4120 candidate drops all strata to 10%(2) -> REAL OBF ACCEPT!
-                    hyps.append(_make_hyp_with_subs(2))
-                else:
-                    # All other windows candidate regresses to 30%(6) -> REAL OBF REJECT
-                    hyps.append(_make_hyp_with_subs(6))
-        return hyps
+                    if eval_win == WINDOW_4120_ACCEPT:
+                        # Window 4120 candidate drops all strata to 10%(2) -> REAL OBF ACCEPT!
+                        hyps.append(_make_hyp_with_subs(2))
+                    else:
+                        # All other windows candidate regresses to 30%(6) -> REAL OBF REJECT
+                        hyps.append(_make_hyp_with_subs(6))
+            return hyps
 
-    runner.batch_transcribe = fake_batch_transcribe
+        runner.batch_transcribe = fake_batch_transcribe
 
     orig_acm_init = runner.AtomicCandidateManager.__init__
 
@@ -812,6 +874,7 @@ def main() -> None:
         checkpoint_interval=args.checkpoint_interval,
         resume=args.resume,
         authorize_gate_error_resume=args.authorize_gate_error_resume,
+        local_files_only=bool(fault_spec.get("use_real_model", False)),
     )
     print("WS07_DRIVER_RESULT:" + json.dumps(result, sort_keys=True))
 

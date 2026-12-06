@@ -93,6 +93,14 @@ def _make_repro_meta(
     config_hash: str = "b" * 64,
     manifest_hash: str = "c" * 64,
     ledger_hash: str = "d" * 64,
+    python_version: str = "3.11.9",
+    torch_version: str = "2.11.0+cpu",
+    transformers_version: str = "5.17.0",
+    numpy_version: str = "1.26.4",
+    cuda_version: str = "NONE",
+    device_type: str = "cpu",
+    hf_model_commit_hash: str = runner.PINNED_HF_REVISION,
+    hf_processor_hash: str = "1" * 64,
 ) -> Dict[str, Any]:
     return {
         "protocol_version": runner.PROTOCOL_VERSION,
@@ -105,6 +113,14 @@ def _make_repro_meta(
         "config_hash": config_hash,
         "dataset_manifest_hash": manifest_hash,
         "ledger_sha256": ledger_hash,
+        "python_version": python_version,
+        "torch_version": torch_version,
+        "transformers_version": transformers_version,
+        "numpy_version": numpy_version,
+        "cuda_version": cuda_version,
+        "device_type": device_type,
+        "hf_model_commit_hash": hf_model_commit_hash,
+        "hf_processor_hash": hf_processor_hash,
     }
 
 
@@ -807,12 +823,18 @@ def test_u06_recoverable_gate_error_commit_then_halt_and_resume_authorization(tm
             authorize_gate_error_resume=False,
         )
 
-    # Resume WITH authorization but changed runner SHA / src tree / config / git commit must FAIL CLOSED
+    # Resume WITH authorization but changed runner SHA / src tree / config / git / runtime / HF provenance MUST FAIL CLOSED
     for changed_repro in (
         _make_repro_meta(runner_sha="e" * 64),
         _make_repro_meta(src_tree_sha="9" * 64),
         _make_repro_meta(git_commit="cafebabe5678"),
         _make_repro_meta(config_hash="7" * 64),
+        _make_repro_meta(hf_model_commit_hash="0" * 40),
+        _make_repro_meta(hf_processor_hash="8" * 64),
+        _make_repro_meta(torch_version="2.99.0"),
+        _make_repro_meta(transformers_version="9.99.0"),
+        _make_repro_meta(cuda_version="12.4"),
+        _make_repro_meta(device_type="cuda"),
     ):
         with pytest.raises(runner.ReproducibilityMismatchError):
             runner.reconcile_and_recover(

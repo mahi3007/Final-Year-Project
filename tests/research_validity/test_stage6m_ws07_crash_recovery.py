@@ -212,6 +212,11 @@ def test_cf01_to_cf10_subprocess_hard_kill_and_recovery_parity(
     Runs real run_cohort3_benchmark() in Process 1, triggers os._exit(137) at the exact
     crash boundary (bypassing all Python finally/cleanup handlers), inspects mid-crash disk state,
     and runs Process 2 (resume=True) through 4124 asserting bit-exact Golden parity.
+
+    Note on CF-01 (and pre-T6 rollback cases CF-02, CF-05, CF-06a, CF-07_*): 23/24 audit fields
+    match bit-for-bit; only `live_error_cache_hit` differs (False on cold restarted OS process RAM
+    vs True in continuous Golden process), which reflects process-local cache telemetry rather than
+    any scientific, gate-metric, or hash divergence (verified via `_assert_matches_golden`).
     """
     ws = tmp_path / f"ws_{crash_point}"
     shutil.copytree(ws07_base_fixture["seed_template"], ws)
@@ -566,7 +571,7 @@ def test_tm01_to_tm10_adversarial_tampering_through_real_runner(
         assert inc["audit_record"]["failure_stage"] == "hash_capture"
         assert json.loads(ptr_file.read_text(encoding="utf-8"))["completed_window_idx"] == 4118
 
-        # TM-08b: T5 stage_frontier_slot Arm 1/Arm 2 hash capture failure -> fails closed before WAL_PREPARED
+        # TM-08b: T5 stage_frontier_slot Arm 1/Arm 2 hash capture failure -> writes uncommitted diagnostic & fails closed before WAL_PREPARED
         ws_s5 = tmp_path / "ws_TM08b"
         shutil.copytree(ws07_base_fixture["seed_template"], ws_s5)
         p_fail_s5 = _run_driver_subprocess(
@@ -579,6 +584,12 @@ def test_tm01_to_tm10_adversarial_tampering_through_real_runner(
         )
         assert p_fail_s5.returncode != 0
         assert "HashCaptureError" in p_fail_s5.stderr
+        inc_s5_path = ws_s5 / "ckpt" / "uncommitted_hash_failure_win_4119.json"
+        assert inc_s5_path.exists(), "T5 HashCaptureError must emit uncommitted_hash_failure diagnostic artifact (FINDING-WS07-03)"
+        inc_s5 = json.loads(inc_s5_path.read_text(encoding="utf-8"))
+        assert inc_s5["window_idx"] == 4119
+        assert inc_s5["error_type"] == "HashCaptureError"
+        assert inc_s5["audit_record"]["window_idx"] == 4119
         assert json.loads((ws_s5 / "ckpt" / "checkpoint_latest.json").read_text(encoding="utf-8"))["completed_window_idx"] == 4118
         assert json.loads((ws_s5 / "ckpt" / runner.WAL_FILENAME).read_text(encoding="utf-8"))["window_idx"] == 4118
         return
