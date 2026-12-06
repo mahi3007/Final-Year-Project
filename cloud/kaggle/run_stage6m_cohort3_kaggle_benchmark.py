@@ -60,8 +60,10 @@ from dsg_ctta.controller.streaming_gate_v14 import StreamingSentinelSafetyGateV1
 from dsg_ctta.controller.shadow import compute_model_parameter_hash
 from dsg_ctta.adaptation.safe_update import (
     AtomicCandidateManager,
+    FatalRollbackCorruptionError,
     compute_masked_suta_loss,
     compute_optimizer_state_hash,
+    validate_optimizer_state,
 )
 from dsg_ctta.data.normalization import TextNormalizer
 from dsg_ctta.data.acoustic import load_and_resample_audio
@@ -76,6 +78,8 @@ WINDOW_SIZE_K = 4
 # WS-05 (Phase 8): Sentinel inference batch size for 1,500-clip full panel evaluation.
 # Placeholder value: TBD from WS-07 GPU testing (U-03). Sized conservatively for CPU runs.
 SENTINEL_BATCH_SIZE = 50
+OPTIMIZER_POLICY_ID = "PA-02-Policy-B-warm-start"
+CANONICAL_STRATA = frozenset({"australia", "canada", "england", "south_asian", "us"})
 
 
 def compute_sha256(path: Path) -> str:
@@ -194,6 +198,344 @@ def batch_transcribe(
         logits = model(input_values).logits
     pred_ids = torch.argmax(logits, dim=-1)
     return processor.batch_decode(pred_ids)
+
+
+def compute_sentinel_errors(
+    model: nn.Module,
+    processor: Wav2Vec2Processor,
+    eligible_recs: List[Dict[str, Any]],
+    eligible_waves: List[np.ndarray],
+    device: torch.device,
+    batch_size: int = SENTINEL_BATCH_SIZE,
+) -> List[int]:
+    """
+    Computes per-utterance edit-distance errors (S+D+I) over the canonical eligible_recs
+    panel in batched order matching eligible_recs 1-to-1.
+    """
+    if len(eligible_recs) != len(eligible_waves):
+        raise ValueError(
+            f"Sentinel record/waveform length mismatch: {len(eligible_recs)} != {len(eligible_waves)}"
+        )
+    errors: List[int] = []
+    for batch_start in range(0, len(eligible_recs), batch_size):
+        batch_recs = eligible_recs[batch_start:batch_start + batch_size]
+        batch_waves = eligible_waves[batch_start:batch_start + batch_size]
+        hyps_batch = batch_transcribe(model, processor, batch_waves, device)
+        if len(hyps_batch) != len(batch_recs):
+            raise RuntimeError(
+                f"batch_transcribe returned {len(hyps_batch)} hypotheses for {len(batch_recs)} inputs"
+            )
+        for i, rec in enumerate(batch_recs):
+            hyp_norm = TextNormalizer.normalize(hyps_batch[i])
+            m = compute_utterance_metrics(rec["reference"], hyp_norm)
+            if m.reference_length != rec["ref_length"]:
+                raise RuntimeError(
+                    f"Reference length drift for {rec['recording_id']}: {m.reference_length} != {rec['ref_length']}"
+                )
+            errors.append(m.substitutions + m.deletions + m.insertions)
+    return errors
+
+
+def _is_adaptable_layernorm_key(param_name: str) -> bool:
+    """Matches the LayerNorm parameter selection rule used by setup_suta_optimizer()."""
+    return "layer_norm" in param_name or "layernorm" in param_name.lower()
+
+
+def _extract_adaptable_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """
+    Extracts adaptable LayerNorm tensors for checkpoint persistence and verifies
+    that every trainable parameter in the model is included in the snapshot.
+    """
+    state_dict = model.state_dict()
+    adaptable = {k: v.detach().cpu() for k, v in state_dict.items() if _is_adaptable_layernorm_key(k)}
+    trainable_names = {name for name, p in model.named_parameters() if p.requires_grad}
+    missing = trainable_names - set(adaptable.keys())
+    if missing:
+        raise RuntimeError(
+            f"Checkpoint LayerNorm filter missed trainable parameters: {sorted(missing)}"
+        )
+    return adaptable
+
+
+def _assert_model_and_optimizer_finite(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    arm_label: str,
+) -> None:
+    """Fail-closed finiteness check across parameters, floating buffers, and optimizer moments."""
+    for name, param in model.named_parameters():
+        if not torch.isfinite(param).all().item():
+            raise RuntimeError(f"{arm_label} parameter '{name}' contains non-finite values.")
+    for name, buf in model.named_buffers():
+        if torch.is_floating_point(buf) and not torch.isfinite(buf).all().item():
+            raise RuntimeError(f"{arm_label} buffer '{name}' contains non-finite values.")
+    opt_finite, opt_err = validate_optimizer_state(optimizer)
+    if not opt_finite:
+        raise RuntimeError(f"{arm_label} optimizer state invalid: {opt_err}")
+
+
+def build_eligible_sentinel_records(
+    gate_records: List[Dict[str, Any]],
+    canonical_strata: Set[str] | frozenset[str] = CANONICAL_STRATA,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """
+    Single-pass canonical filter over the full sentinel panel (U-05-A).
+    Only zero-reference-length utterances may be excluded; excluded counts are recorded per stratum.
+    """
+    eligible_records: List[Dict[str, Any]] = []
+    excluded_by_stratum: Dict[str, int] = {s: 0 for s in sorted(canonical_strata)}
+
+    for idx, record in enumerate(gate_records):
+        raw_transcript = record.get("transcript", "")
+        reference = TextNormalizer.normalize(raw_transcript) if raw_transcript else ""
+        reference_length = len(reference.split()) if reference.strip() else 0
+        stratum = record.get("stratum_code", "unknown")
+        if reference_length <= 0:
+            excluded_by_stratum[stratum] = excluded_by_stratum.get(stratum, 0) + 1
+            continue
+        eligible_records.append({
+            "recording_id": record["recording_id"],
+            "speaker_id": record["speaker_id"],
+            "stratum_code": stratum,
+            "reference": reference,
+            "ref_length": reference_length,
+            "original_index": idx,
+        })
+
+    return eligible_records, excluded_by_stratum
+
+
+def build_sentinel_cache_identity(
+    gate_records: List[Dict[str, Any]],
+    parent_manifest_sha256: str,
+    eligible_records: List[Dict[str, Any]],
+    excluded_by_stratum: Dict[str, int],
+    inference_config: Dict[str, Any],
+) -> Tuple[str, str]:
+    """
+    Builds cryptographic digests for the sentinel manifest and inference configuration
+    so cached live-model sentinel errors automatically invalidate on any manifest or config change.
+    """
+    manifest_payload = {
+        "parent_manifest_sha256": parent_manifest_sha256,
+        "gate_record_count": len(gate_records),
+        "eligible_record_ids": [r["recording_id"] for r in eligible_records],
+        "excluded_by_stratum": excluded_by_stratum,
+        "gate_records": [
+            {
+                "recording_id": r["recording_id"],
+                "speaker_id": r["speaker_id"],
+                "stratum_code": r["stratum_code"],
+                "transcript": r.get("transcript"),
+            }
+            for r in gate_records
+        ],
+    }
+    manifest_hash = hashlib.sha256(
+        json.dumps(manifest_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    config_hash = hashlib.sha256(
+        json.dumps(inference_config, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return manifest_hash, config_hash
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def save_verified_checkpoint(
+    checkpoint_dir: Path,
+    checkpoint_pointer: Path,
+    win_idx: int,
+    run_id: str,
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    rec_lines_cnt: int,
+    sentinel_panel_summary: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, Dict[str, str]]:
+    """
+    Atomically serializes verified model + optimizer state together with integrity hashes (D-03).
+    Fails closed if parameters/optimizer states are non-finite or hash capture fails.
+    """
+    _assert_model_and_optimizer_finite(arm2_model, arm2_optimizer, "Arm 2")
+    _assert_model_and_optimizer_finite(arm3_model, arm3_optimizer, "Arm 3")
+
+    hashes = {
+        "arm1_param_hash": compute_model_parameter_hash(arm1_model),
+        "arm2_model_hash": compute_model_parameter_hash(arm2_model),
+        "arm3_model_hash": compute_model_parameter_hash(arm3_model),
+        "arm2_optimizer_hash": compute_optimizer_state_hash(arm2_optimizer),
+        "arm3_optimizer_hash": compute_optimizer_state_hash(arm3_optimizer),
+    }
+
+    state_filename = f"state_win_{win_idx:04d}.pt"
+    state_path = checkpoint_dir / state_filename
+    tmp_state_path = checkpoint_dir / f".{state_filename}.tmp"
+
+    payload = {
+        "arm1_param_hash": hashes["arm1_param_hash"],
+        "arm2_state": _extract_adaptable_state_dict(arm2_model),
+        "arm2_opt_state": arm2_optimizer.state_dict(),
+        "arm3_state": _extract_adaptable_state_dict(arm3_model),
+        "arm3_opt_state": arm3_optimizer.state_dict(),
+        "rng_state": capture_full_rng_state(),
+        "records_jsonl_lines": rec_lines_cnt,
+        "window_idx": win_idx,
+        "optimizer_policy_id": OPTIMIZER_POLICY_ID,
+        "arm2_model_hash": hashes["arm2_model_hash"],
+        "arm3_model_hash": hashes["arm3_model_hash"],
+        "arm2_optimizer_hash": hashes["arm2_optimizer_hash"],
+        "arm3_optimizer_hash": hashes["arm3_optimizer_hash"],
+        "run_id": run_id,
+        "sentinel_panel_summary": sentinel_panel_summary,
+    }
+    torch.save(payload, tmp_state_path)
+    os.replace(tmp_state_path, state_path)
+
+    _atomic_write_json(
+        checkpoint_pointer,
+        {
+            "completed_window_idx": win_idx,
+            "state_file": state_filename,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "run_id": run_id,
+            "optimizer_policy_id": OPTIMIZER_POLICY_ID,
+            "arm3_model_hash": hashes["arm3_model_hash"],
+            "arm3_optimizer_hash": hashes["arm3_optimizer_hash"],
+        },
+    )
+    return state_path, hashes
+
+
+def load_and_verify_checkpoint(
+    checkpoint_dir: Path,
+    checkpoint_pointer: Path,
+    records_jsonl: Path,
+    num_windows: int,
+    device: torch.device,
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+) -> Tuple[int, Optional[str]]:
+    """
+    Loads checkpoint and enforces strict model/optimizer/policy hash integrity before resuming.
+    Returns (start_window_idx, resumed_run_id). Fails closed on any missing file or hash mismatch.
+    """
+    with open(checkpoint_pointer, "r", encoding="utf-8") as f:
+        ckpt_info = json.load(f)
+
+    last_win = ckpt_info.get("completed_window_idx", -1)
+    resumed_run_id = ckpt_info.get("run_id")
+
+    if last_win >= num_windows - 1:
+        print("  All windows already completed according to checkpoint! Finalizing...")
+        return num_windows, resumed_run_id
+    if last_win < 0:
+        raise RuntimeError(f"Invalid completed_window_idx={last_win} in {checkpoint_pointer}")
+
+    ckpt_pt_file = checkpoint_dir / ckpt_info["state_file"]
+    if not ckpt_pt_file.exists():
+        raise FileNotFoundError(
+            f"Checkpoint pointer references missing state file: {ckpt_pt_file}"
+        )
+
+    saved_state = torch.load(ckpt_pt_file, map_location=device, weights_only=False)
+    if saved_state.get("window_idx") != last_win:
+        raise RuntimeError(
+            f"Checkpoint window mismatch: pointer={last_win}, state={saved_state.get('window_idx')}"
+        )
+    if ckpt_info.get("run_id") and saved_state.get("run_id") and ckpt_info["run_id"] != saved_state["run_id"]:
+        raise RuntimeError(
+            f"Checkpoint run_id mismatch: pointer={ckpt_info['run_id']}, state={saved_state['run_id']}"
+        )
+    if ckpt_info.get("arm3_model_hash") and ckpt_info["arm3_model_hash"] != saved_state.get("arm3_model_hash"):
+        raise RuntimeError(
+            f"Checkpoint pointer arm3_model_hash mismatch: pointer={ckpt_info['arm3_model_hash']}, state={saved_state.get('arm3_model_hash')}"
+        )
+    if ckpt_info.get("arm3_optimizer_hash") and ckpt_info["arm3_optimizer_hash"] != saved_state.get("arm3_optimizer_hash"):
+        raise RuntimeError(
+            f"Checkpoint pointer arm3_optimizer_hash mismatch: pointer={ckpt_info['arm3_optimizer_hash']}, state={saved_state.get('arm3_optimizer_hash')}"
+        )
+
+    policy_id = saved_state.get("optimizer_policy_id")
+    if policy_id != OPTIMIZER_POLICY_ID:
+        raise RuntimeError(
+            f"Checkpoint optimizer_policy_id mismatch: expected '{OPTIMIZER_POLICY_ID}', got '{policy_id}'"
+        )
+
+    required_hash_keys = (
+        "arm1_param_hash",
+        "arm2_model_hash",
+        "arm3_model_hash",
+        "arm2_optimizer_hash",
+        "arm3_optimizer_hash",
+    )
+    for k in required_hash_keys:
+        val = saved_state.get(k)
+        if not val or str(val).startswith("HASH_CAPTURE_FAILED:"):
+            raise RuntimeError(f"Checkpoint missing or invalid integrity hash '{k}': {val}")
+
+    current_arm1_hash = compute_model_parameter_hash(arm1_model)
+    if current_arm1_hash != saved_state["arm1_param_hash"]:
+        raise RuntimeError(
+            f"Frozen Arm 1 parameter hash mismatch on resume: expected={saved_state['arm1_param_hash']}, current={current_arm1_hash}"
+        )
+
+    res2 = arm2_model.load_state_dict(saved_state["arm2_state"], strict=False)
+    if res2.unexpected_keys:
+        raise RuntimeError(f"Unexpected keys in Arm 2 checkpoint state: {res2.unexpected_keys}")
+    arm2_optimizer.load_state_dict(saved_state["arm2_opt_state"])
+
+    res3 = arm3_model.load_state_dict(saved_state["arm3_state"], strict=False)
+    if res3.unexpected_keys:
+        raise RuntimeError(f"Unexpected keys in Arm 3 checkpoint state: {res3.unexpected_keys}")
+    arm3_optimizer.load_state_dict(saved_state["arm3_opt_state"])
+
+    _assert_model_and_optimizer_finite(arm2_model, arm2_optimizer, "Arm 2 (resumed)")
+    _assert_model_and_optimizer_finite(arm3_model, arm3_optimizer, "Arm 3 (resumed)")
+
+    hash_checks = [
+        ("arm2_model_hash", compute_model_parameter_hash(arm2_model), saved_state["arm2_model_hash"]),
+        ("arm3_model_hash", compute_model_parameter_hash(arm3_model), saved_state["arm3_model_hash"]),
+        ("arm2_optimizer_hash", compute_optimizer_state_hash(arm2_optimizer), saved_state["arm2_optimizer_hash"]),
+        ("arm3_optimizer_hash", compute_optimizer_state_hash(arm3_optimizer), saved_state["arm3_optimizer_hash"]),
+    ]
+    for label, actual, expected in hash_checks:
+        if actual != expected:
+            raise RuntimeError(
+                f"Checkpoint integrity verification failed for {label}: expected={expected}, restored={actual}"
+            )
+
+    if records_jsonl.exists():
+        with open(records_jsonl, "r", encoding="utf-8") as rf_chk:
+            existing_lines = sum(1 for _ in rf_chk)
+        expected_lines = int(saved_state["records_jsonl_lines"])
+        if existing_lines < expected_lines:
+            raise RuntimeError(
+                f"Prequential records JSONL truncated on resume: expected>={expected_lines}, actual={existing_lines}"
+            )
+
+    if "rng_state" not in saved_state:
+        raise RuntimeError("Checkpoint missing required 'rng_state'.")
+    restore_full_rng_state(saved_state["rng_state"])
+
+    if saved_state.get("run_id"):
+        resumed_run_id = saved_state["run_id"]
+
+    start_window_idx = last_win + 1
+    print(f"  Verified hashes & restored live models, optimizers, and RNG state at window {start_window_idx}!")
+    return start_window_idx, resumed_run_id
 
 
 def run_cohort3_benchmark(
@@ -324,7 +666,7 @@ def run_cohort3_benchmark(
     num_windows = (num_clips + WINDOW_SIZE_K - 1) // WINDOW_SIZE_K
     num_updates = num_windows - 1
 
-    canonical_strata = {"australia", "canada", "england", "south_asian", "us"}
+    canonical_strata = set(CANONICAL_STRATA)
     safety_gate = StreamingSentinelSafetyGateV14(
         epsilon_r_pp=0.0000,
         epsilon_g_pp=2.0000,
@@ -343,74 +685,26 @@ def run_cohort3_benchmark(
     records_jsonl = output_dir / "prequential_stream_records.jsonl"
 
     start_window_idx = 0
-    # WS-05 (Phase 8): Run-level UUID for JSONL audit and checkpoint integrity (D-03).
-    # Assigned once per process invocation; persistent across checkpoint resume sessions in WS-06 scope.
+    # WS-05 (Phase 8): Run-level UUID preserved across verified checkpoint resumes.
     run_id = str(uuid.uuid4())
-    print(f"  Run ID (this session): {run_id}")
-
-    # WS-05 (Phase 8): Live-error cache for sentinel inference.
-    # Cache is keyed to (live_model_hash, sentinel_manifest_hash) to ensure invalidation
-    # whenever the live model changes via promotion. The sentinel manifest hash is computed
-    # once at startup and never changes (gate_records are fixed for the benchmark run).
-    # On promotion, live_model_hash changes -> cache miss -> live errors recomputed.
-    # On rejection/guard, live_model_hash unchanged -> cache hit -> live errors reused.
-    _sentinel_manifest_hash: str = hashlib.sha256(
-        json.dumps(
-            [{"recording_id": r["recording_id"], "transcript": r["transcript"]} for r in gate_records],
-            sort_keys=True
-        ).encode("utf-8")
-    ).hexdigest()
-    _live_error_cache: Dict[str, List[int]] = {}
-
-    def get_or_compute_live_errors(
-        current_live_model_hash: str,
-        eligible_recs: List[Dict],
-        eligible_waves: List[np.ndarray],
-    ) -> List[int]:
-        """
-        Returns cached per-utterance live edit-distance error list if live model hash matches.
-        Recomputes via full sentinel inference if cache is stale (live model was promoted).
-        Cache key: (live_model_hash, sentinel_manifest_hash).
-        """
-        cache_key = current_live_model_hash + "|" + _sentinel_manifest_hash
-        if cache_key in _live_error_cache:
-            return _live_error_cache[cache_key]
-        # Cache miss: run batched live-model inference over the full eligible panel
-        all_live_errors: List[int] = []
-        for batch_start in range(0, len(eligible_recs), SENTINEL_BATCH_SIZE):
-            batch_recs = eligible_recs[batch_start:batch_start + SENTINEL_BATCH_SIZE]
-            batch_waves = eligible_waves[batch_start:batch_start + SENTINEL_BATCH_SIZE]
-            live_hyps_batch = batch_transcribe(arm3_model, processor, batch_waves, device)
-            for i, rec in enumerate(batch_recs):
-                ref_norm = rec["reference"]  # already normalized during eligible_records construction
-                hyp_norm = TextNormalizer.normalize(live_hyps_batch[i])
-                m = compute_utterance_metrics(ref_norm, hyp_norm)
-                all_live_errors.append(m.substitutions + m.deletions + m.insertions)
-        _live_error_cache.clear()   # evict any stale entry
-        _live_error_cache[cache_key] = all_live_errors
-        return all_live_errors
-
     if resume and checkpoint_pointer.exists():
-        print("\n[Step 5] Checkpoint Detected! Inspecting for Trajectory Resume...")
-        with open(checkpoint_pointer, "r", encoding="utf-8") as f:
-            ckpt_info = json.load(f)
-        last_win = ckpt_info.get("completed_window_idx", -1)
-        if 0 <= last_win < num_windows - 1:
-            start_window_idx = last_win + 1
-            ckpt_pt_file = checkpoint_dir / ckpt_info["state_file"]
-            if ckpt_pt_file.exists():
-                saved_state = torch.load(ckpt_pt_file, map_location=device, weights_only=False)
-                arm2_model.load_state_dict(saved_state["arm2_state"], strict=False)
-                arm2_optimizer.load_state_dict(saved_state["arm2_opt_state"])
-                arm3_model.load_state_dict(saved_state["arm3_state"], strict=False)
-                arm3_optimizer.load_state_dict(saved_state["arm3_opt_state"])
-                if "rng_state" in saved_state:
-                    restore_full_rng_state(saved_state["rng_state"])
-                print(f"  Successfully restored live models, optimizers, and RNG state at window {start_window_idx}!")
-                print(f"  Resuming from window {start_window_idx} / {num_windows}...")
-        elif last_win >= num_windows - 1:
-            print("  All windows already completed according to checkpoint! Finalizing...")
-            start_window_idx = num_windows
+        print("\n[Step 5] Checkpoint Detected! Verifying Hashes & Inspecting Resume...")
+        start_window_idx, resumed_run_id = load_and_verify_checkpoint(
+            checkpoint_dir=checkpoint_dir,
+            checkpoint_pointer=checkpoint_pointer,
+            records_jsonl=records_jsonl,
+            num_windows=num_windows,
+            device=device,
+            arm1_model=arm1_model,
+            arm2_model=arm2_model,
+            arm2_optimizer=arm2_optimizer,
+            arm3_model=arm3_model,
+            arm3_optimizer=arm3_optimizer,
+        )
+        if resumed_run_id:
+            run_id = resumed_run_id
+        print(f"  Resuming run_id={run_id} from window {start_window_idx} / {num_windows}...")
+    print(f"  Active Run ID: {run_id}")
 
     print("\n" + "=" * 80)
     print(f"STREAMING EXECUTION COMMENCED: Windows {start_window_idx} to {num_windows}")
@@ -431,35 +725,25 @@ def run_cohort3_benchmark(
     # Only zero-reference-length utterances may be excluded (approved rule).
     # All five arrays passed to evaluate_candidate() derive from this list in lock-step.
     print("\n[Step 6b] Building Canonical Eligible Sentinel Records (U-05-A single-pass)...")
-    eligible_records: List[Dict] = []
-    excluded_by_stratum: Dict[str, int] = {}
-    for idx, record in enumerate(gate_records):
-        raw_transcript = record.get("transcript", "")
-        reference = TextNormalizer.normalize(raw_transcript) if raw_transcript else ""
-        reference_length = len(reference.split()) if reference.strip() else 0
-        if reference_length <= 0:
-            stratum = record.get("stratum_code", "unknown")
-            excluded_by_stratum[stratum] = excluded_by_stratum.get(stratum, 0) + 1
-            continue
-        eligible_records.append({
-            "recording_id": record["recording_id"],
-            "speaker_id":   record["speaker_id"],
-            "stratum_code": record["stratum_code"],
-            "reference":    reference,          # pre-normalized, length > 0 guaranteed
-            "ref_length":   reference_length,
-            "original_index": idx,
-        })
+    eligible_records, excluded_by_stratum = build_eligible_sentinel_records(
+        gate_records=gate_records,
+        canonical_strata=canonical_strata,
+    )
 
     # Build the aligned waveform list from the same eligible_records order
     eligible_waves: List[np.ndarray] = [
         gate_cache[rec["recording_id"]] for rec in eligible_records
     ]
 
+    excluded_total = sum(excluded_by_stratum.values())
+    sentinel_panel_summary = {
+        "total_inspected": len(gate_records),
+        "eligible_count": len(eligible_records),
+        "excluded_zero_ref_total": excluded_total,
+        "excluded_by_stratum": excluded_by_stratum,
+    }
     print(f"  Eligible sentinel records: {len(eligible_records)} / {len(gate_records)}")
-    if excluded_by_stratum:
-        print(f"  Excluded (zero-ref-length) by stratum: {excluded_by_stratum}")
-    else:
-        print("  No records excluded (all 1,500 have positive reference length).")
+    print(f"  Excluded (zero-ref-length) by stratum: {excluded_by_stratum}")
 
     # Pre-build the fixed arrays that never change between windows (speaker_ids, stratum_groups, ref_lengths)
     sentinel_speaker_ids:    List[str] = [rec["speaker_id"]   for rec in eligible_records]
@@ -471,10 +755,57 @@ def run_cohort3_benchmark(
     assert len(sentinel_speaker_ids) == len(sentinel_ref_lengths),    "speaker_ids / ref_lengths length mismatch"
     assert len(sentinel_speaker_ids) == len(eligible_waves),          "speaker_ids / eligible_waves length mismatch"
     assert all(length > 0 for length in sentinel_ref_lengths),        "Zero-length reference slipped through filter"
-    assert set(sentinel_stratum_groups) == {"australia", "canada", "england", "south_asian", "us"}, (
+    assert set(sentinel_stratum_groups) == canonical_strata, (
         f"Missing required strata: observed={set(sentinel_stratum_groups)}"
     )
     print(f"  Sentinel alignment assertions passed: {len(eligible_records)} records, 5 strata verified.")
+
+    # WS-05 (Phase 8): Live-error cache keyed to (live_model_hash, sentinel_manifest_hash, inference_config_hash, training_mode).
+    _sentinel_inference_config = {
+        "model_id": MODEL_ID,
+        "sampling_rate": 16000,
+        "padding": True,
+        "decoding": "ctc_greedy_argmax",
+        "sentinel_batch_size": SENTINEL_BATCH_SIZE,
+        "text_normalizer": "TextNormalizer.normalize",
+        "zero_ref_exclusion_rule": "reference_length <= 0",
+        "device_type": device.type,
+    }
+    _sentinel_manifest_hash, _inference_config_hash = build_sentinel_cache_identity(
+        gate_records=gate_records,
+        parent_manifest_sha256=m_hash,
+        eligible_records=eligible_records,
+        excluded_by_stratum=excluded_by_stratum,
+        inference_config=_sentinel_inference_config,
+    )
+    _live_error_cache: Dict[str, List[int]] = {}
+
+    def get_or_compute_live_errors(
+        current_live_model_hash: str,
+        eligible_recs: List[Dict[str, Any]],
+        eligible_waves_list: List[np.ndarray],
+    ) -> List[int]:
+        """
+        Returns cached per-utterance live edit-distance error list if live model hash,
+        sentinel manifest digest, inference config digest, and eval mode all match.
+        """
+        cache_key = (
+            f"{current_live_model_hash}|{_sentinel_manifest_hash}"
+            f"|{_inference_config_hash}|train={bool(arm3_model.training)}"
+        )
+        if cache_key in _live_error_cache:
+            return _live_error_cache[cache_key]
+        all_live_errors = compute_sentinel_errors(
+            model=arm3_model,
+            processor=processor,
+            eligible_recs=eligible_recs,
+            eligible_waves=eligible_waves_list,
+            device=device,
+            batch_size=SENTINEL_BATCH_SIZE,
+        )
+        _live_error_cache.clear()
+        _live_error_cache[cache_key] = all_live_errors
+        return all_live_errors
 
     # 8. Main Streaming Adaptation Loop
     t_stream_start = time.time()
@@ -546,6 +877,7 @@ def run_cohort3_benchmark(
             # Manual deepcopy + setup_suta_optimizer removed; clone_optimizer() inside ACM
             # preserves live optimizer moments (warm-start) with fully isolated storage.
             hash_before_adapt = arm3_manager.get_live_model_hash()
+            opt_hash_before_adapt = arm3_manager.get_live_optimizer_hash()
             candidate_arm3, cand_optimizer = arm3_manager.create_candidate()
             candidate_arm3.eval()
 
@@ -564,12 +896,14 @@ def run_cohort3_benchmark(
             )
 
             if arm3_result.numerical_status != "SUCCESS_FINITE":
-                # Numerical guard fired: discard candidate, verify live invariant, skip gate.
+                # Numerical guard fired: discard candidate, verify live invariant (model + optimizer), skip gate.
                 # NOTE: `continue` is intentionally retained here pending WS-06 centralized
                 # finalizer authorization. Do not remove until WS-06 is implemented together.
                 arm3_manager.discard_candidate(
-                    candidate_arm3, cand_optimizer,
-                    expected_live_model_hash=hash_before_adapt
+                    candidate_arm3,
+                    cand_optimizer,
+                    expected_live_model_hash=hash_before_adapt,
+                    expected_live_opt_hash=opt_hash_before_adapt,
                 )
                 del candidate_arm3, cand_optimizer
                 print(f"[WS-05 GUARD] Arm 3 numerical guard fired at window {win_idx}: "
@@ -587,15 +921,14 @@ def run_cohort3_benchmark(
             )
 
             # 2. Compute per-utterance candidate errors via batched sentinel inference
-            cand_errors: List[int] = []
-            for batch_start in range(0, len(eligible_records), SENTINEL_BATCH_SIZE):
-                batch_recs = eligible_records[batch_start:batch_start + SENTINEL_BATCH_SIZE]
-                batch_waves = eligible_waves[batch_start:batch_start + SENTINEL_BATCH_SIZE]
-                cand_hyps_batch = batch_transcribe(candidate_arm3, processor, batch_waves, device)
-                for i, rec in enumerate(batch_recs):
-                    hyp_norm = TextNormalizer.normalize(cand_hyps_batch[i])
-                    m = compute_utterance_metrics(rec["reference"], hyp_norm)
-                    cand_errors.append(m.substitutions + m.deletions + m.insertions)
+            cand_errors: List[int] = compute_sentinel_errors(
+                model=candidate_arm3,
+                processor=processor,
+                eligible_recs=eligible_records,
+                eligible_waves=eligible_waves,
+                device=device,
+                batch_size=SENTINEL_BATCH_SIZE,
+            )
 
             # 3. Mandatory alignment assertions before gate call (U-05-A contract)
             assert len(sentinel_speaker_ids) == len(sentinel_stratum_groups)
@@ -603,7 +936,7 @@ def run_cohort3_benchmark(
             assert len(sentinel_speaker_ids) == len(cand_errors)
             assert len(sentinel_speaker_ids) == len(sentinel_ref_lengths)
             assert all(length > 0 for length in sentinel_ref_lengths)
-            assert set(sentinel_stratum_groups) == {"australia", "canada", "england", "south_asian", "us"}
+            assert set(sentinel_stratum_groups) == canonical_strata
 
             # 4. Call authoritative DSG gate with per-utterance arrays
             # window_id = win_idx (raw stream window index; OBF look-index convention preserved, U-01)
@@ -619,8 +952,32 @@ def run_cohort3_benchmark(
             # 5. Atomic promotion or discard based on gate_result.passed_gate
             if gate_result.passed_gate:
                 # ACM atomic promotion: candidate model + optimizer promoted together (D-01, D-03)
-                new_model_hash, new_opt_hash = arm3_manager.promote_candidate(
-                    candidate_arm3, cand_optimizer
+                cand_model_hash_expected = compute_model_parameter_hash(candidate_arm3)
+                cand_opt_hash_expected = compute_optimizer_state_hash(cand_optimizer)
+                try:
+                    new_model_hash, new_opt_hash = arm3_manager.promote_candidate(
+                        candidate_arm3, cand_optimizer
+                    )
+                except FatalRollbackCorruptionError:
+                    # FRC-1 / FRC-2: Live state corrupted/unknown — do NOT call discard_candidate().
+                    del candidate_arm3, cand_optimizer
+                    print(f"[WS-05 FATAL] Window {win_idx}: FatalRollbackCorruptionError during promote_candidate; aborting.")
+                    raise
+                except RuntimeError:
+                    # Non-fatal promotion error: ACM rollback restored live state. Verify both hashes and fail closed.
+                    arm3_manager.discard_candidate(
+                        candidate_arm3,
+                        cand_optimizer,
+                        expected_live_model_hash=hash_before_adapt,
+                        expected_live_opt_hash=opt_hash_before_adapt,
+                    )
+                    del candidate_arm3, cand_optimizer
+                    raise
+                assert new_model_hash == cand_model_hash_expected, (
+                    f"Promoted model hash mismatch: {new_model_hash} != {cand_model_hash_expected}"
+                )
+                assert new_opt_hash == cand_opt_hash_expected, (
+                    f"Promoted optimizer hash mismatch: {new_opt_hash} != {cand_opt_hash_expected}"
                 )
                 print(f"[WS-05 GATE] Window {win_idx}: ACCEPT "
                       f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
@@ -628,10 +985,12 @@ def run_cohort3_benchmark(
                 # Invalidate live-error cache: live model has changed after promotion
                 _live_error_cache.clear()
             else:
-                # Gate rejected: discard candidate, verify live state invariant
+                # Gate rejected: discard candidate, verify live model + optimizer state invariance
                 arm3_manager.discard_candidate(
-                    candidate_arm3, cand_optimizer,
-                    expected_live_model_hash=hash_before_adapt
+                    candidate_arm3,
+                    cand_optimizer,
+                    expected_live_model_hash=hash_before_adapt,
+                    expected_live_opt_hash=opt_hash_before_adapt,
                 )
                 print(f"[WS-05 GATE] Window {win_idx}: REJECT "
                       f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
@@ -641,56 +1000,21 @@ def run_cohort3_benchmark(
 
         # Checkpoint serialization
         if (win_idx + 1) % checkpoint_interval == 0 or win_idx == num_windows - 1:
-            state_filename = f"state_win_{win_idx:04d}.pt"
-            state_path = checkpoint_dir / state_filename
             with open(records_jsonl, "r", encoding="utf-8") as rf_cnt:
                 rec_lines_cnt = sum(1 for _ in rf_cnt)
-            # WS-05 (Phase 8 / D-03): Extended checkpoint dict with optimizer policy ID,
-            # model/optimizer hashes and run_id for consistency verification on resume.
-            # Hash capture failures are non-fatal but must not be silently swallowed;
-            # a string sentinel value is recorded so verifiers can detect the gap.
-            try:
-                _arm2_model_hash = compute_model_parameter_hash(arm2_model)
-            except Exception as _he:
-                _arm2_model_hash = f"HASH_CAPTURE_FAILED:{_he}"
-            try:
-                _arm3_model_hash = compute_model_parameter_hash(arm3_model)
-            except Exception as _he:
-                _arm3_model_hash = f"HASH_CAPTURE_FAILED:{_he}"
-            try:
-                _arm2_opt_hash = compute_optimizer_state_hash(arm2_optimizer)
-            except Exception as _he:
-                _arm2_opt_hash = f"HASH_CAPTURE_FAILED:{_he}"
-            try:
-                _arm3_opt_hash = compute_optimizer_state_hash(arm3_optimizer)
-            except Exception as _he:
-                _arm3_opt_hash = f"HASH_CAPTURE_FAILED:{_he}"
-
-            torch.save({
-                "arm1_param_hash":      compute_model_parameter_hash(arm1_model),
-                "arm2_state":           {k: v.cpu() for k, v in arm2_model.state_dict().items() if "layer_norm" in k},
-                "arm2_opt_state":       arm2_optimizer.state_dict(),
-                "arm3_state":           {k: v.cpu() for k, v in arm3_model.state_dict().items() if "layer_norm" in k},
-                "arm3_opt_state":       arm3_optimizer.state_dict(),
-                "rng_state":            capture_full_rng_state(),
-                "records_jsonl_lines":  rec_lines_cnt,
-                "window_idx":           win_idx,
-                # D-03 fields (WS-05)
-                "optimizer_policy_id":  "PA-02-Policy-B-warm-start",
-                "arm2_model_hash":      _arm2_model_hash,
-                "arm3_model_hash":      _arm3_model_hash,
-                "arm2_optimizer_hash":  _arm2_opt_hash,
-                "arm3_optimizer_hash":  _arm3_opt_hash,
-                "run_id":               run_id,
-            }, state_path)
-
-            with open(checkpoint_pointer, "w", encoding="utf-8") as pf:
-                json.dump({
-                    "completed_window_idx": win_idx,
-                    "state_file":           state_filename,
-                    "timestamp_utc":        datetime.now(timezone.utc).isoformat(),
-                    "run_id":               run_id,
-                }, pf, indent=2)
+            save_verified_checkpoint(
+                checkpoint_dir=checkpoint_dir,
+                checkpoint_pointer=checkpoint_pointer,
+                win_idx=win_idx,
+                run_id=run_id,
+                arm1_model=arm1_model,
+                arm2_model=arm2_model,
+                arm2_optimizer=arm2_optimizer,
+                arm3_model=arm3_model,
+                arm3_optimizer=arm3_optimizer,
+                rec_lines_cnt=rec_lines_cnt,
+                sentinel_panel_summary=sentinel_panel_summary,
+            )
 
         t_win_elapsed = time.time() - t_win_0
         if (win_idx + 1) % 25 == 0 or win_idx == num_windows - 1:
@@ -711,7 +1035,10 @@ def run_cohort3_benchmark(
         "total_windows": num_windows,
         "total_clips": num_clips,
         "elapsed_seconds": t_total,
-        "output_tar": str(tar_path)
+        "output_tar": str(tar_path),
+        "run_id": run_id,
+        "optimizer_policy_id": OPTIMIZER_POLICY_ID,
+        "sentinel_panel_summary": sentinel_panel_summary,
     }
 
 
