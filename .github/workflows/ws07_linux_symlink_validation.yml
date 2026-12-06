@@ -1,0 +1,110 @@
+name: WS-07 Linux Symlink Containment Validation
+
+# Manual-only read-only validation workflow for WS-07 Linux OS symlink containment testing.
+# Based cleanly on baseline c992b56 when executed from temp/ws07-linux-symlink-validation.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-symlink-containment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository (read-only)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Verify parent baseline is frozen c992b56 and working tree clean
+        run: |
+          uname -a
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^)" = "c992b56fed249b1af4c4b42dae42dc3bf92cc771"
+          git diff --exit-code HEAD^ HEAD -- cloud/ src/ tests/
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install non-GPU CPU validation dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install transformers numpy pandas scipy soundfile librosa pydantic pytest
+
+      - name: Verify real Linux OS symlink capability and containment logic
+        env:
+          PYTHONPATH: "${{ github.workspace }}:${{ github.workspace }}/src"
+        run: |
+          python - <<'PY'
+          import os
+          import tempfile
+          from pathlib import Path
+          import cloud.kaggle.run_stage6m_cohort3_kaggle_benchmark as runner
+
+          with tempfile.TemporaryDirectory() as td:
+              tp = Path(td)
+              fake_repo = tp / "repo_tree"
+              ext_dir = tp / "external_dir"
+              (fake_repo / "sub_out").mkdir(parents=True)
+              ext_dir.mkdir(parents=True)
+
+              # 1. External path accepted
+              runner.validate_external_run_directories(
+                  output_dir=ext_dir / "out",
+                  checkpoint_dir=ext_dir / "ckpt",
+                  repo_root=fake_repo,
+              )
+
+              # 2. Internal non-symlink path rejected
+              try:
+                  runner.validate_external_run_directories(
+                      output_dir=fake_repo / "sub_out",
+                      checkpoint_dir=ext_dir / "ckpt",
+                      repo_root=fake_repo,
+                  )
+                  raise AssertionError("Expected internal path to fail closed")
+              except runner.WS06IntegrityError:
+                  pass
+
+              # 3. Real OS symlink outside repo -> inside repo rejected
+              ext_link = tp / "ext_link_to_repo"
+              os.symlink(fake_repo / "sub_out", ext_link, target_is_directory=True)
+              assert ext_link.is_symlink()
+              try:
+                  runner.validate_external_run_directories(
+                      output_dir=ext_link,
+                      checkpoint_dir=ext_dir / "ckpt",
+                      repo_root=fake_repo,
+                  )
+                  raise AssertionError("Expected external symlink resolving inside repo to fail closed")
+              except runner.WS06IntegrityError:
+                  pass
+
+              # 4. Real OS symlink inside repo -> outside repo rejected
+              int_link = fake_repo / "int_link_to_ext"
+              os.symlink(ext_dir, int_link, target_is_directory=True)
+              assert int_link.is_symlink()
+              try:
+                  runner.validate_external_run_directories(
+                      output_dir=int_link,
+                      checkpoint_dir=ext_dir / "ckpt",
+                      repo_root=fake_repo,
+                  )
+                  raise AssertionError("Expected internal symlink pointing outside repo to fail closed")
+              except runner.WS06IntegrityError:
+                  pass
+
+          print("LINUX_REAL_SYMLINK_VERIFICATION: PASSED")
+          PY
+
+      - name: Run pytest -k symlink (exact c992b56 test suite)
+        env:
+          PYTHONPATH: "${{ github.workspace }}:${{ github.workspace }}/src"
+        run: |
+          python -m pytest tests/research_validity/test_stage6m_ws07_provenance_audit.py -k symlink -vv
