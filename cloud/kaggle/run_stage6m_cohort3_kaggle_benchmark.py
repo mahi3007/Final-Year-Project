@@ -80,6 +80,10 @@ WINDOW_SIZE_K = 4
 SENTINEL_BATCH_SIZE = 50
 OPTIMIZER_POLICY_ID = "PA-02-Policy-B-warm-start"
 CANONICAL_STRATA = frozenset({"australia", "canada", "england", "south_asian", "us"})
+APPROVED_SENTINEL_SPEAKERS_PER_STRATUM = 20
+APPROVED_SENTINEL_TOTAL_SPEAKERS = 100
+APPROVED_SENTINEL_CLIPS_PER_STRATUM = 300
+APPROVED_SENTINEL_TOTAL_CLIPS = 1500
 
 
 def compute_sha256(path: Path) -> str:
@@ -101,7 +105,32 @@ def capture_full_rng_state() -> Dict[str, Any]:
     return state
 
 
+def _validate_rng_state(state: Any) -> None:
+    """Validates structure and tensor integrity of serialized RNG state before restoring."""
+    if not isinstance(state, dict):
+        raise RuntimeError(f"Checkpoint rng_state must be dict, got {type(state).__name__}")
+    for required_key in ("python", "numpy", "torch_cpu"):
+        if required_key not in state or state[required_key] is None:
+            raise RuntimeError(f"Checkpoint rng_state missing required key '{required_key}'.")
+    py_state = state["python"]
+    if not isinstance(py_state, tuple) or len(py_state) != 3:
+        raise RuntimeError("Checkpoint rng_state['python'] has invalid structure.")
+    np_state = state["numpy"]
+    if not isinstance(np_state, tuple) or len(np_state) != 5:
+        raise RuntimeError("Checkpoint rng_state['numpy'] has invalid structure.")
+    torch_cpu = state["torch_cpu"]
+    if not isinstance(torch_cpu, torch.Tensor) or torch_cpu.dtype != torch.uint8 or torch_cpu.ndim != 1 or torch_cpu.numel() == 0:
+        raise RuntimeError("Checkpoint rng_state['torch_cpu'] must be a non-empty 1D uint8 Tensor.")
+    if torch.cuda.is_available():
+        if "torch_cuda" not in state or not isinstance(state["torch_cuda"], (list, tuple)) or len(state["torch_cuda"]) == 0:
+            raise RuntimeError("Checkpoint rng_state missing CUDA RNG state on CUDA host.")
+        for t in state["torch_cuda"]:
+            if not isinstance(t, torch.Tensor) or t.dtype != torch.uint8 or t.numel() == 0:
+                raise RuntimeError("Checkpoint rng_state['torch_cuda'] contains invalid tensor entry.")
+
+
 def restore_full_rng_state(state: Dict[str, Any]) -> None:
+    _validate_rng_state(state)
     random.setstate(state["python"])
     np.random.set_state(state["numpy"])
     torch.set_rng_state(state["torch_cpu"])
@@ -305,6 +334,119 @@ def build_eligible_sentinel_records(
     return eligible_records, excluded_by_stratum
 
 
+def validate_and_summarize_sentinel_composition(
+    gate_records: List[Dict[str, Any]],
+    eligible_records: List[Dict[str, Any]],
+    excluded_by_stratum: Dict[str, int],
+    canonical_strata: Set[str] | frozenset[str] = CANONICAL_STRATA,
+    min_speakers_per_stratum: int = APPROVED_SENTINEL_SPEAKERS_PER_STRATUM,
+    expected_total_speakers: int = APPROVED_SENTINEL_TOTAL_SPEAKERS,
+    expected_raw_clips_per_stratum: int = APPROVED_SENTINEL_CLIPS_PER_STRATUM,
+    expected_raw_clips_total: int = APPROVED_SENTINEL_TOTAL_CLIPS,
+) -> Dict[str, Any]:
+    """
+    Explicit pre- and post-filter validation of sentinel composition (WS-05).
+    Verifies unique speakers per stratum, eligible clips per stratum, excluded counts
+    per stratum, and presence of all five canonical strata without lowering approved bounds.
+    """
+    canonical_set = set(canonical_strata)
+    if len(gate_records) != expected_raw_clips_total:
+        raise ValueError(
+            f"Raw sentinel clip count mismatch: expected {expected_raw_clips_total}, got {len(gate_records)}"
+        )
+
+    raw_clips_by_stratum: Dict[str, int] = {s: 0 for s in sorted(canonical_set)}
+    raw_speakers_by_stratum: Dict[str, Set[str]] = {s: set() for s in sorted(canonical_set)}
+    spk_to_stratum: Dict[str, str] = {}
+    for r in gate_records:
+        s = r.get("stratum_code")
+        spk = r.get("speaker_id")
+        if s not in canonical_set:
+            raise ValueError(f"Non-canonical stratum in raw sentinel panel: '{s}'")
+        if not spk:
+            raise ValueError("Empty speaker_id in raw sentinel panel.")
+        if spk in spk_to_stratum and spk_to_stratum[spk] != s:
+            raise ValueError(
+                f"Conflicting speaker stratum for '{spk}': '{spk_to_stratum[spk]}' vs '{s}'"
+            )
+        spk_to_stratum[spk] = s
+        raw_clips_by_stratum[s] += 1
+        raw_speakers_by_stratum[s].add(spk)
+
+    for s in sorted(canonical_set):
+        if raw_clips_by_stratum[s] != expected_raw_clips_per_stratum:
+            raise ValueError(
+                f"Raw clips mismatch for stratum '{s}': expected {expected_raw_clips_per_stratum}, got {raw_clips_by_stratum[s]}"
+            )
+        if len(raw_speakers_by_stratum[s]) < min_speakers_per_stratum:
+            raise ValueError(
+                f"Raw unique speakers below approved minimum for '{s}': {len(raw_speakers_by_stratum[s])} < {min_speakers_per_stratum}"
+            )
+
+    unexpected_excl_strata = set(excluded_by_stratum.keys()) - canonical_set
+    if unexpected_excl_strata:
+        raise ValueError(f"Unexpected strata in excluded sentinel records: {sorted(unexpected_excl_strata)}")
+
+    eligible_clips_by_stratum: Dict[str, int] = {s: 0 for s in sorted(canonical_set)}
+    retained_speaker_sets: Dict[str, Set[str]] = {s: set() for s in sorted(canonical_set)}
+    all_retained_speakers: Set[str] = set()
+    for rec in eligible_records:
+        s = rec.get("stratum_code")
+        spk = rec.get("speaker_id")
+        if s not in canonical_set:
+            raise ValueError(f"Non-canonical stratum in eligible sentinel records: '{s}'")
+        if rec.get("ref_length", 0) <= 0:
+            raise ValueError(f"Zero-reference-length utterance leaked into eligible_records: {rec.get('recording_id')}")
+        eligible_clips_by_stratum[s] += 1
+        retained_speaker_sets[s].add(spk)
+        all_retained_speakers.add(spk)
+
+    retained_speakers_by_stratum = {s: len(retained_speaker_sets[s]) for s in sorted(canonical_set)}
+    excluded_norm_by_stratum = {s: int(excluded_by_stratum.get(s, 0)) for s in sorted(canonical_set)}
+
+    for s in sorted(canonical_set):
+        n_spk = retained_speakers_by_stratum[s]
+        n_clips = eligible_clips_by_stratum[s]
+        n_excl = excluded_norm_by_stratum[s]
+        if n_spk < min_speakers_per_stratum:
+            raise ValueError(
+                f"Post-filter unique speaker count below approved minimum for stratum '{s}': "
+                f"retained={n_spk} < required={min_speakers_per_stratum} "
+                f"(excluded_zero_ref={n_excl})."
+            )
+        if n_spk < len(raw_speakers_by_stratum[s]):
+            raise ValueError(
+                f"Zero-reference filtering dropped all recordings for speaker(s) in stratum '{s}': "
+                f"raw={len(raw_speakers_by_stratum[s])}, retained={n_spk}."
+            )
+        if n_clips <= 0 or n_clips < n_spk:
+            raise ValueError(
+                f"Insufficient eligible clips for stratum '{s}': clips={n_clips}, speakers={n_spk}."
+            )
+        if n_clips + n_excl != raw_clips_by_stratum[s]:
+            raise ValueError(
+                f"Sentinel accounting mismatch for stratum '{s}': "
+                f"eligible({n_clips}) + excluded({n_excl}) != raw({raw_clips_by_stratum[s]})."
+            )
+
+    if len(all_retained_speakers) < expected_total_speakers:
+        raise ValueError(
+            f"Post-filter total unique speakers below approved count: "
+            f"{len(all_retained_speakers)} < {expected_total_speakers}."
+        )
+
+    return {
+        "total_inspected": len(gate_records),
+        "eligible_count": len(eligible_records),
+        "excluded_zero_ref_total": sum(excluded_norm_by_stratum.values()),
+        "total_retained_speakers": len(all_retained_speakers),
+        "canonical_strata": sorted(canonical_set),
+        "retained_speakers_by_stratum": retained_speakers_by_stratum,
+        "eligible_clips_by_stratum": eligible_clips_by_stratum,
+        "excluded_by_stratum": excluded_norm_by_stratum,
+    }
+
+
 def build_sentinel_cache_identity(
     gate_records: List[Dict[str, Any]],
     parent_manifest_sha256: str,
@@ -429,49 +571,50 @@ def load_and_verify_checkpoint(
     arm3_optimizer: torch.optim.Optimizer,
 ) -> Tuple[int, Optional[str]]:
     """
-    Loads checkpoint and enforces strict model/optimizer/policy hash integrity before resuming.
-    Returns (start_window_idx, resumed_run_id). Fails closed on any missing file or hash mismatch.
+    Loads checkpoint and enforces strict model/optimizer/policy/RNG integrity before resuming
+    OR returning completed-run status. Fails closed on any missing file, invalid pointer, or mismatch.
     """
     with open(checkpoint_pointer, "r", encoding="utf-8") as f:
         ckpt_info = json.load(f)
 
     last_win = ckpt_info.get("completed_window_idx", -1)
-    resumed_run_id = ckpt_info.get("run_id")
+    if not isinstance(last_win, int) or isinstance(last_win, bool) or last_win < 0 or last_win >= num_windows:
+        raise RuntimeError(
+            f"Invalid completed_window_idx={last_win!r} in {checkpoint_pointer} (expected 0 <= idx < {num_windows})"
+        )
 
-    if last_win >= num_windows - 1:
-        print("  All windows already completed according to checkpoint! Finalizing...")
-        return num_windows, resumed_run_id
-    if last_win < 0:
-        raise RuntimeError(f"Invalid completed_window_idx={last_win} in {checkpoint_pointer}")
+    state_file_name = ckpt_info.get("state_file")
+    if not state_file_name or not isinstance(state_file_name, str):
+        raise RuntimeError(f"Checkpoint pointer missing valid 'state_file': {ckpt_info}")
 
-    ckpt_pt_file = checkpoint_dir / ckpt_info["state_file"]
+    ckpt_pt_file = checkpoint_dir / state_file_name
     if not ckpt_pt_file.exists():
         raise FileNotFoundError(
             f"Checkpoint pointer references missing state file: {ckpt_pt_file}"
         )
 
     saved_state = torch.load(ckpt_pt_file, map_location=device, weights_only=False)
+    if not isinstance(saved_state, dict):
+        raise RuntimeError(f"Corrupt checkpoint payload type: {type(saved_state).__name__}")
+
     if saved_state.get("window_idx") != last_win:
         raise RuntimeError(
             f"Checkpoint window mismatch: pointer={last_win}, state={saved_state.get('window_idx')}"
         )
-    if ckpt_info.get("run_id") and saved_state.get("run_id") and ckpt_info["run_id"] != saved_state["run_id"]:
+
+    ptr_run_id = ckpt_info.get("run_id")
+    state_run_id = saved_state.get("run_id")
+    if not ptr_run_id or not state_run_id or ptr_run_id != state_run_id:
         raise RuntimeError(
-            f"Checkpoint run_id mismatch: pointer={ckpt_info['run_id']}, state={saved_state['run_id']}"
-        )
-    if ckpt_info.get("arm3_model_hash") and ckpt_info["arm3_model_hash"] != saved_state.get("arm3_model_hash"):
-        raise RuntimeError(
-            f"Checkpoint pointer arm3_model_hash mismatch: pointer={ckpt_info['arm3_model_hash']}, state={saved_state.get('arm3_model_hash')}"
-        )
-    if ckpt_info.get("arm3_optimizer_hash") and ckpt_info["arm3_optimizer_hash"] != saved_state.get("arm3_optimizer_hash"):
-        raise RuntimeError(
-            f"Checkpoint pointer arm3_optimizer_hash mismatch: pointer={ckpt_info['arm3_optimizer_hash']}, state={saved_state.get('arm3_optimizer_hash')}"
+            f"Checkpoint run_id missing or mismatch: pointer={ptr_run_id!r}, state={state_run_id!r}"
         )
 
-    policy_id = saved_state.get("optimizer_policy_id")
-    if policy_id != OPTIMIZER_POLICY_ID:
+    ptr_policy_id = ckpt_info.get("optimizer_policy_id")
+    state_policy_id = saved_state.get("optimizer_policy_id")
+    if state_policy_id != OPTIMIZER_POLICY_ID or (ptr_policy_id is not None and ptr_policy_id != OPTIMIZER_POLICY_ID):
         raise RuntimeError(
-            f"Checkpoint optimizer_policy_id mismatch: expected '{OPTIMIZER_POLICY_ID}', got '{policy_id}'"
+            f"Checkpoint optimizer_policy_id mismatch: expected '{OPTIMIZER_POLICY_ID}', "
+            f"pointer={ptr_policy_id!r}, state={state_policy_id!r}"
         )
 
     required_hash_keys = (
@@ -483,8 +626,19 @@ def load_and_verify_checkpoint(
     )
     for k in required_hash_keys:
         val = saved_state.get(k)
-        if not val or str(val).startswith("HASH_CAPTURE_FAILED:"):
-            raise RuntimeError(f"Checkpoint missing or invalid integrity hash '{k}': {val}")
+        if not val or not isinstance(val, str) or val.startswith("HASH_CAPTURE_FAILED:"):
+            raise RuntimeError(f"Checkpoint missing or invalid integrity hash '{k}': {val!r}")
+
+    ptr_m3_hash = ckpt_info.get("arm3_model_hash")
+    if not ptr_m3_hash or ptr_m3_hash != saved_state["arm3_model_hash"]:
+        raise RuntimeError(
+            f"Checkpoint pointer arm3_model_hash missing/mismatch: pointer={ptr_m3_hash!r}, state={saved_state['arm3_model_hash']!r}"
+        )
+    ptr_o3_hash = ckpt_info.get("arm3_optimizer_hash")
+    if not ptr_o3_hash or ptr_o3_hash != saved_state["arm3_optimizer_hash"]:
+        raise RuntimeError(
+            f"Checkpoint pointer arm3_optimizer_hash missing/mismatch: pointer={ptr_o3_hash!r}, state={saved_state['arm3_optimizer_hash']!r}"
+        )
 
     current_arm1_hash = compute_model_parameter_hash(arm1_model)
     if current_arm1_hash != saved_state["arm1_param_hash"]:
@@ -492,14 +646,26 @@ def load_and_verify_checkpoint(
             f"Frozen Arm 1 parameter hash mismatch on resume: expected={saved_state['arm1_param_hash']}, current={current_arm1_hash}"
         )
 
-    res2 = arm2_model.load_state_dict(saved_state["arm2_state"], strict=False)
-    if res2.unexpected_keys:
-        raise RuntimeError(f"Unexpected keys in Arm 2 checkpoint state: {res2.unexpected_keys}")
-    arm2_optimizer.load_state_dict(saved_state["arm2_opt_state"])
+    for arm_label, target_model, state_key in (
+        ("Arm 2", arm2_model, "arm2_state"),
+        ("Arm 3", arm3_model, "arm3_state"),
+    ):
+        if state_key not in saved_state or not isinstance(saved_state[state_key], dict):
+            raise RuntimeError(f"Checkpoint missing '{state_key}' dictionary for {arm_label}.")
+        expected_ln_keys = {k for k in target_model.state_dict().keys() if _is_adaptable_layernorm_key(k)}
+        saved_keys = set(saved_state[state_key].keys())
+        missing_ln = expected_ln_keys - saved_keys
+        if missing_ln:
+            raise RuntimeError(
+                f"Checkpoint {state_key} missing expected LayerNorm keys: {sorted(missing_ln)}"
+            )
+        load_res = target_model.load_state_dict(saved_state[state_key], strict=False)
+        if load_res.unexpected_keys:
+            raise RuntimeError(f"Unexpected keys in {arm_label} checkpoint state: {load_res.unexpected_keys}")
 
-    res3 = arm3_model.load_state_dict(saved_state["arm3_state"], strict=False)
-    if res3.unexpected_keys:
-        raise RuntimeError(f"Unexpected keys in Arm 3 checkpoint state: {res3.unexpected_keys}")
+    if "arm2_opt_state" not in saved_state or "arm3_opt_state" not in saved_state:
+        raise RuntimeError("Checkpoint missing optimizer state dicts ('arm2_opt_state' / 'arm3_opt_state').")
+    arm2_optimizer.load_state_dict(saved_state["arm2_opt_state"])
     arm3_optimizer.load_state_dict(saved_state["arm3_opt_state"])
 
     _assert_model_and_optimizer_finite(arm2_model, arm2_optimizer, "Arm 2 (resumed)")
@@ -517,25 +683,38 @@ def load_and_verify_checkpoint(
                 f"Checkpoint integrity verification failed for {label}: expected={expected}, restored={actual}"
             )
 
+    expected_lines_raw = saved_state.get("records_jsonl_lines")
+    if not isinstance(expected_lines_raw, int) or isinstance(expected_lines_raw, bool) or expected_lines_raw < 0:
+        raise RuntimeError(f"Checkpoint missing or invalid 'records_jsonl_lines': {expected_lines_raw!r}")
+    if expected_lines_raw > 0 and not records_jsonl.exists():
+        raise FileNotFoundError(
+            f"Checkpoint expects {expected_lines_raw} lines in missing records JSONL: {records_jsonl}"
+        )
     if records_jsonl.exists():
         with open(records_jsonl, "r", encoding="utf-8") as rf_chk:
             existing_lines = sum(1 for _ in rf_chk)
-        expected_lines = int(saved_state["records_jsonl_lines"])
-        if existing_lines < expected_lines:
+        if existing_lines < expected_lines_raw:
             raise RuntimeError(
-                f"Prequential records JSONL truncated on resume: expected>={expected_lines}, actual={existing_lines}"
+                f"Prequential records JSONL truncated on resume: expected>={expected_lines_raw}, actual={existing_lines}"
             )
 
     if "rng_state" not in saved_state:
         raise RuntimeError("Checkpoint missing required 'rng_state'.")
-    restore_full_rng_state(saved_state["rng_state"])
+    try:
+        restore_full_rng_state(saved_state["rng_state"])
+    except Exception as rng_exc:
+        raise RuntimeError(f"Checkpoint RNG state invalid: {rng_exc}") from rng_exc
 
-    if saved_state.get("run_id"):
-        resumed_run_id = saved_state["run_id"]
+    if last_win >= num_windows - 1:
+        print(
+            f"  Completed checkpoint passed full integrity verification "
+            f"(window_idx={last_win}, run_id={state_run_id})! Finalizing..."
+        )
+        return num_windows, state_run_id
 
     start_window_idx = last_win + 1
     print(f"  Verified hashes & restored live models, optimizers, and RNG state at window {start_window_idx}!")
-    return start_window_idx, resumed_run_id
+    return start_window_idx, state_run_id
 
 
 def run_cohort3_benchmark(
@@ -729,21 +908,26 @@ def run_cohort3_benchmark(
         gate_records=gate_records,
         canonical_strata=canonical_strata,
     )
+    sentinel_panel_summary = validate_and_summarize_sentinel_composition(
+        gate_records=gate_records,
+        eligible_records=eligible_records,
+        excluded_by_stratum=excluded_by_stratum,
+        canonical_strata=canonical_strata,
+    )
 
     # Build the aligned waveform list from the same eligible_records order
     eligible_waves: List[np.ndarray] = [
         gate_cache[rec["recording_id"]] for rec in eligible_records
     ]
 
-    excluded_total = sum(excluded_by_stratum.values())
-    sentinel_panel_summary = {
-        "total_inspected": len(gate_records),
-        "eligible_count": len(eligible_records),
-        "excluded_zero_ref_total": excluded_total,
-        "excluded_by_stratum": excluded_by_stratum,
-    }
-    print(f"  Eligible sentinel records: {len(eligible_records)} / {len(gate_records)}")
-    print(f"  Excluded (zero-ref-length) by stratum: {excluded_by_stratum}")
+    print(
+        f"  Eligible sentinel records: {sentinel_panel_summary['eligible_count']} / "
+        f"{sentinel_panel_summary['total_inspected']} "
+        f"({sentinel_panel_summary['total_retained_speakers']} unique speakers across 5 strata)"
+    )
+    print(f"  Retained unique speakers by stratum: {sentinel_panel_summary['retained_speakers_by_stratum']}")
+    print(f"  Eligible clips by stratum:           {sentinel_panel_summary['eligible_clips_by_stratum']}")
+    print(f"  Excluded (zero-ref-length) by stratum: {sentinel_panel_summary['excluded_by_stratum']}")
 
     # Pre-build the fixed arrays that never change between windows (speaker_ids, stratum_groups, ref_lengths)
     sentinel_speaker_ids:    List[str] = [rec["speaker_id"]   for rec in eligible_records]
@@ -758,7 +942,10 @@ def run_cohort3_benchmark(
     assert set(sentinel_stratum_groups) == canonical_strata, (
         f"Missing required strata: observed={set(sentinel_stratum_groups)}"
     )
-    print(f"  Sentinel alignment assertions passed: {len(eligible_records)} records, 5 strata verified.")
+    print(
+        f"  Sentinel composition & alignment assertions passed: "
+        f"{len(eligible_records)} records, {sentinel_panel_summary['total_retained_speakers']} speakers, 5 strata verified."
+    )
 
     # WS-05 (Phase 8): Live-error cache keyed to (live_model_hash, sentinel_manifest_hash, inference_config_hash, training_mode).
     _sentinel_inference_config = {
@@ -897,8 +1084,11 @@ def run_cohort3_benchmark(
 
             if arm3_result.numerical_status != "SUCCESS_FINITE":
                 # Numerical guard fired: discard candidate, verify live invariant (model + optimizer), skip gate.
-                # NOTE: `continue` is intentionally retained here pending WS-06 centralized
-                # finalizer authorization. Do not remove until WS-06 is implemented together.
+                # WS-05 INTERIM LIMITATION: `continue` is intentionally retained pending WS-06
+                # centralized finalizer authorization. Because Arm 2 already promoted earlier in
+                # this window, a crash/resume after a numerical-guard window without a checkpoint
+                # is NOT safely resumable (window replay would double-step Arm 2). WS-06 must
+                # coordinate model/optimizer state, checkpoints, and JSONL audit commits atomically.
                 arm3_manager.discard_candidate(
                     candidate_arm3,
                     cand_optimizer,
@@ -908,7 +1098,7 @@ def run_cohort3_benchmark(
                 del candidate_arm3, cand_optimizer
                 print(f"[WS-05 GUARD] Arm 3 numerical guard fired at window {win_idx}: "
                       f"{arm3_result.numerical_status} — {arm3_result.failure_reason}")
-                continue  # WS-06: replace with structured if/else + finalizer
+                continue  # WS-06: replace with structured if/else + crash-consistent finalizer & checkpointing
 
             # WS-05: Evaluate Candidate against Full 1,500-clip Sentinel Panel (authoritative DSG gate)
             # U-05-A: Use canonical eligible_records list (single-pass, pre-built above).
