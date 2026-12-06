@@ -79,11 +79,123 @@ WINDOW_SIZE_K = 4
 # Placeholder value: TBD from WS-07 GPU testing (U-03). Sized conservatively for CPU runs.
 SENTINEL_BATCH_SIZE = 50
 OPTIMIZER_POLICY_ID = "PA-02-Policy-B-warm-start"
+PROTOCOL_VERSION = "Stage 6M v1.5 (Section 14.7)"
+AUDIT_SCHEMA_VERSION = "2.1"
 CANONICAL_STRATA = frozenset({"australia", "canada", "england", "south_asian", "us"})
 APPROVED_SENTINEL_SPEAKERS_PER_STRATUM = 20
 APPROVED_SENTINEL_TOTAL_SPEAKERS = 100
 APPROVED_SENTINEL_CLIPS_PER_STRATUM = 300
 APPROVED_SENTINEL_TOTAL_CLIPS = 1500
+
+AUDIT_REQUIRED_KEYS: Tuple[str, ...] = (
+    "schema_version",
+    "run_id",
+    "window_idx",
+    "timestamp_utc_start",
+    "timestamp_utc_end",
+    "arm3_acceptance_flag",
+    "arm3_decision_reason",
+    "candidate_promoted",
+    "arm3_numerical_status",
+    "arm3_live_model_hash_before",
+    "arm3_live_model_hash_after",
+)
+AUDIT_CONDITIONAL_KEYS: Tuple[str, ...] = (
+    "arm3_live_optimizer_hash_before",
+    "arm3_live_optimizer_hash_after",
+    "failure_stage",
+    "failure_message",
+    "gate_delta_r",
+    "gate_ucb_r",
+    "gate_ucb_max_group",
+    "gate_worst_group",
+    "gate_ucb_d",
+    "gate_z_obf",
+    "gate_rejection_reasons",
+    "live_error_cache_hit",
+    "arm3_numerical_failure_reason",
+)
+AUDIT_ALL_24_KEYS = frozenset(AUDIT_REQUIRED_KEYS + AUDIT_CONDITIONAL_KEYS)
+assert len(AUDIT_REQUIRED_KEYS) == 11 and len(AUDIT_CONDITIONAL_KEYS) == 13 and len(AUDIT_ALL_24_KEYS) == 24
+
+CLOSED_DECISION_REASONS = frozenset({
+    "gate_accept",
+    "gate_reject",
+    "numerical_guard",
+    "gate_error",
+    "prediction_only",
+    "unexpected_incomplete",
+})
+CLOSED_FAILURE_STAGES = frozenset({
+    "numerical_guard",
+    "sentinel_inference",
+    "gate_evaluation",
+    "promotion_failure",
+    "fatal_rollback_corruption",
+    "hash_capture",
+    "checkpoint_commit",
+    "unexpected",
+})
+STREAM_RECORD_REQUIRED_KEYS = frozenset({
+    "window_idx",
+    "recording_id",
+    "speaker_id",
+    "stratum_code",
+    "hyp_arm1",
+    "hyp_arm2",
+    "hyp_arm3",
+})
+FRONTIER_SLOTS = ("frontier_slot_a.pt", "frontier_slot_b.pt")
+WAL_FILENAME = "txn_wal.json"
+GATE_ERROR_HALT_FILENAME = "RUN_HALTED_GATE_ERROR"
+CORRUPTION_HALT_LOCK_FILENAME = "RUN_HALTED_CORRUPTION.lock"
+FATAL_INCIDENT_FILENAME = "fatal_corruption_incident.json"
+AUDIT_JSONL_FILENAME = "window_audit_records.jsonl"
+HASH_FAILURE_PREFIX = "HASH_CAPTURE_FAILED:"
+
+
+class WS06IntegrityError(RuntimeError):
+    """Fail-closed integrity violation detected across WAL, checkpoint, or JSONLs."""
+
+
+class DuplicateAuditRecordError(WS06IntegrityError):
+    """Duplicate window_idx detected in committed audit log."""
+
+
+class MissingAuditRecordError(WS06IntegrityError):
+    """Gap in contiguous window_idx sequence detected in audit log."""
+
+
+class RecordsBeyondCheckpointError(WS06IntegrityError):
+    """JSONL records exist beyond committed checkpoint without matching PREPARED WAL."""
+
+
+class AuditLogCorruptionError(WS06IntegrityError):
+    """Malformed JSON or torn line detected in JSONL logs outside valid WAL roll-forward."""
+
+
+class AuditSchemaValidationError(WS06IntegrityError):
+    """Audit record violates Schema v2.1 (24-key, enum, finiteness, or conditional contract)."""
+
+
+class AuditChainIntegrityError(WS06IntegrityError):
+    """Cross-window hash chain continuity violated in committed audit log."""
+
+
+class RunIdMismatchError(WS06IntegrityError):
+    """run_id disagrees across checkpoint pointer, WAL, checkpoint payload, or audit log."""
+
+
+class ReproducibilityMismatchError(WS06IntegrityError):
+    """Runner SHA, git commit, protocol, config, or manifest changed across halt/resume."""
+
+
+class HashCaptureError(WS06IntegrityError):
+    """Model or optimizer hash capture failed."""
+
+
+class RecoverableGateErrorHalt(RuntimeError):
+    """Raised after durable WAL commit on recoverable gate_error (U-06 Option A)."""
 
 
 def compute_sha256(path: Path) -> str:
@@ -482,13 +594,658 @@ def build_sentinel_cache_identity(
     return manifest_hash, config_hash
 
 
-def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+def _fsync_dir(dir_path: Path) -> None:
+    """Flushes directory metadata where supported (POSIX/Linux); no-op on Windows."""
+    if os.name == "nt":
+        return
+    flags = getattr(os, "O_RDONLY", 0)
+    fd = os.open(str(dir_path), flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, raw_bytes: bytes) -> None:
     tmp_path = path.with_name(f".{path.name}.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
+    with open(tmp_path, "wb") as fh:
+        fh.write(raw_bytes)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp_path, path)
+    _fsync_dir(path.parent)
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    serialized = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
+    _atomic_write_bytes(path, serialized)
+
+
+def _atomic_torch_save(path: Path, payload: Dict[str, Any]) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    with open(tmp_path, "wb") as fh:
+        torch.save(payload, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+    _fsync_dir(path.parent)
+
+
+def _compute_bytes_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_prefix_sha256_and_size(path: Path, prefix_bytes: Optional[int] = None) -> Tuple[int, int, str]:
+    """
+    Returns (file_size_bytes, prefix_line_count, sha256_of_prefix_or_full).
+    Raises WS06IntegrityError if prefix_bytes exceeds actual file size.
+    """
+    if not path.exists():
+        if prefix_bytes is not None and prefix_bytes > 0:
+            raise WS06IntegrityError(f"Expected >= {prefix_bytes} bytes in missing file: {path}")
+        return 0, 0, hashlib.sha256(b"").hexdigest()
+
+    actual_size = path.stat().st_size
+    if prefix_bytes is not None and actual_size < prefix_bytes:
+        raise WS06IntegrityError(
+            f"File truncated before committed offset {prefix_bytes} in {path}: actual={actual_size}"
+        )
+    limit = actual_size if prefix_bytes is None else prefix_bytes
+    h = hashlib.sha256()
+    remaining = limit
+    line_count = 0
+    with open(path, "rb") as fh:
+        while remaining > 0:
+            chunk = fh.read(min(65536, remaining))
+            if not chunk:
+                break
+            h.update(chunk)
+            line_count += chunk.count(b"\n")
+            remaining -= len(chunk)
+    if remaining != 0:
+        raise WS06IntegrityError(f"Short read while hashing prefix of {path}: missing {remaining} bytes")
+    return actual_size, line_count, h.hexdigest()
+
+
+def _compute_post_append_digest(
+    path: Path,
+    expected_prefix_bytes: int,
+    payload_bytes: bytes,
+) -> Tuple[int, str, int, int, str, int]:
+    """Computes exact pre- and post-append sizes, line counts, and SHA-256 digests."""
+    if path.exists():
+        actual_size = path.stat().st_size
+        if actual_size != expected_prefix_bytes:
+            raise WS06IntegrityError(
+                f"Unexpected size drift in {path} prior to append: "
+                f"actual={actual_size}, expected={expected_prefix_bytes}"
+            )
+    pre_size, pre_lines, pre_sha256 = _read_prefix_sha256_and_size(path, expected_prefix_bytes)
+    h = hashlib.sha256()
+    if path.exists() and expected_prefix_bytes > 0:
+        with open(path, "rb") as fh:
+            rem = expected_prefix_bytes
+            while rem > 0:
+                chunk = fh.read(min(65536, rem))
+                if not chunk:
+                    raise WS06IntegrityError(f"Unexpected EOF hashing {path}")
+                h.update(chunk)
+                rem -= len(chunk)
+    h.update(payload_bytes)
+    post_bytes = pre_size + len(payload_bytes)
+    post_lines = pre_lines + payload_bytes.count(b"\n")
+    return pre_size, pre_sha256, pre_lines, post_bytes, h.hexdigest(), post_lines
+
+
+def _truncate_append_and_fsync(
+    path: Path,
+    expected_prefix_bytes: int,
+    expected_prefix_sha256: str,
+    payload_utf8: str,
+) -> Tuple[int, int, str]:
+    """
+    Verifies committed prefix [0, expected_prefix_bytes), truncates any partial uncommitted tail,
+    appends payload_utf8, fsyncs, and returns (post_size_bytes, post_line_count, post_sha256).
+    """
+    payload_bytes = payload_utf8.encode("utf-8")
+    _, pre_lines, actual_pre_sha256 = _read_prefix_sha256_and_size(path, expected_prefix_bytes)
+    if actual_pre_sha256 != expected_prefix_sha256:
+        raise WS06IntegrityError(
+            f"Prefix SHA-256 mismatch on {path} at offset {expected_prefix_bytes}: "
+            f"expected={expected_prefix_sha256}, actual={actual_pre_sha256}"
+        )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "r+b" if path.exists() else "w+b"
+    with open(path, mode) as fh:
+        fh.truncate(expected_prefix_bytes)
+        fh.seek(expected_prefix_bytes)
+        fh.write(payload_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    _fsync_dir(path.parent)
+
+    post_size, post_lines, post_sha256 = _read_prefix_sha256_and_size(path, None)
+    expected_post_size = expected_prefix_bytes + len(payload_bytes)
+    if post_size != expected_post_size:
+        raise WS06IntegrityError(
+            f"Post-append byte length mismatch on {path}: expected={expected_post_size}, actual={post_size}"
+        )
+    if post_lines != pre_lines + payload_bytes.count(b"\n"):
+        raise WS06IntegrityError(f"Post-append newline count mismatch on {path}")
+    return post_size, post_lines, post_sha256
+
+
+def _capture_hash_or_marker(hash_fn: Any, target_obj: Any) -> Tuple[str, Optional[Exception]]:
+    """Captures 64-char SHA-256 hex digest or explicit HASH_CAPTURE_FAILED marker; never swallows."""
+    try:
+        digest = hash_fn(target_obj)
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
+            raise ValueError(f"Invalid digest format returned: {digest!r}")
+        return digest.lower(), None
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {str(exc)[:180]}"
+        return f"{HASH_FAILURE_PREFIX}{msg}", exc
+
+
+def _resolve_git_provenance() -> Tuple[str, str, Optional[bool]]:
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(PROJECT_ROOT), stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(PROJECT_ROOT), stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        dirty_out = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=str(PROJECT_ROOT), stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        return commit, branch, bool(dirty_out)
+    except Exception:
+        return "UNKNOWN_NO_GIT", "UNKNOWN_NO_GIT", None
+
+
+def _compute_package_tree_sha256(pkg_dir: Path) -> str:
+    """Computes deterministic SHA-256 across all Python sources under src/dsg_ctta."""
+    h = hashlib.sha256()
+    if pkg_dir.exists():
+        for py_path in sorted(pkg_dir.rglob("*.py")):
+            rel = py_path.relative_to(pkg_dir).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(py_path.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def collect_reproducibility_metadata(
+    manifest_sha256: str,
+    ledger_sha256: str,
+    num_windows: int,
+    num_updates: int,
+    lr: float = 1e-4,
+    suta_temperature: float = 2.5,
+    suta_alpha: float = 0.5,
+) -> Dict[str, Any]:
+    commit, branch, dirty = _resolve_git_provenance()
+    runner_sha256 = compute_sha256(Path(__file__).resolve())
+    dsg_ctta_tree_sha256 = _compute_package_tree_sha256(PROJECT_ROOT / "src" / "dsg_ctta")
+    config_payload = {
+        "protocol_version": PROTOCOL_VERSION,
+        "audit_schema_version": AUDIT_SCHEMA_VERSION,
+        "model_id": MODEL_ID,
+        "registered_seed": REGISTERED_SEED,
+        "window_size_k": WINDOW_SIZE_K,
+        "num_windows": num_windows,
+        "num_updates": num_updates,
+        "optimizer_policy_id": OPTIMIZER_POLICY_ID,
+        "lr": lr,
+        "suta_temperature": suta_temperature,
+        "suta_alpha": suta_alpha,
+        "loss_fn": "compute_masked_suta_loss",
+        "gate_epsilon_r_pp": 0.0,
+        "gate_epsilon_g_pp": 2.0,
+        "gate_epsilon_d_pp": 0.0,
+        "gate_alpha_target": 0.05,
+        "sentinel_batch_size": SENTINEL_BATCH_SIZE,
+        "canonical_strata": sorted(CANONICAL_STRATA),
+        "dataset_manifest_hash": manifest_sha256,
+        "ledger_sha256": ledger_sha256,
+    }
+    config_hash = hashlib.sha256(json.dumps(config_payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "protocol_version": PROTOCOL_VERSION,
+        "optimizer_policy_id": OPTIMIZER_POLICY_ID,
+        "implementation_git_commit": commit,
+        "implementation_git_branch": branch,
+        "implementation_git_dirty": dirty,
+        "runner_sha256": runner_sha256,
+        "dsg_ctta_tree_sha256": dsg_ctta_tree_sha256,
+        "config_hash": config_hash,
+        "dataset_manifest_hash": manifest_sha256,
+        "ledger_sha256": ledger_sha256,
+    }
+
+
+def verify_reproducibility_metadata(
+    expected_meta: Dict[str, Any],
+    actual_meta: Dict[str, Any],
+    context_label: str,
+    require_exact_runner_and_git: bool = True,
+) -> None:
+    if not isinstance(expected_meta, dict) or not isinstance(actual_meta, dict):
+        raise ReproducibilityMismatchError(f"Missing reproducibility_metadata in {context_label}")
+    always_keys = (
+        "protocol_version",
+        "optimizer_policy_id",
+        "config_hash",
+        "dataset_manifest_hash",
+        "ledger_sha256",
+    )
+    for k in always_keys:
+        if expected_meta.get(k) != actual_meta.get(k) or not expected_meta.get(k):
+            raise ReproducibilityMismatchError(
+                f"Reproducibility mismatch in {context_label} for '{k}': "
+                f"saved={expected_meta.get(k)!r}, current={actual_meta.get(k)!r}"
+            )
+    if require_exact_runner_and_git:
+        if expected_meta.get("runner_sha256") != actual_meta.get("runner_sha256"):
+            raise ReproducibilityMismatchError(
+                f"Runner SHA-256 changed since {context_label}: "
+                f"saved={expected_meta.get('runner_sha256')!r}, current={actual_meta.get('runner_sha256')!r}. "
+                f"Start a new run with a new run_id instead of resuming."
+            )
+        exp_tree = expected_meta.get("dsg_ctta_tree_sha256")
+        act_tree = actual_meta.get("dsg_ctta_tree_sha256")
+        if exp_tree is not None and exp_tree != act_tree:
+            raise ReproducibilityMismatchError(
+                f"src/dsg_ctta source tree SHA-256 changed since {context_label}: saved={exp_tree!r}, current={act_tree!r}"
+            )
+        exp_git = expected_meta.get("implementation_git_commit")
+        act_git = actual_meta.get("implementation_git_commit")
+        if exp_git != act_git and "UNKNOWN_NO_GIT" not in (exp_git, act_git):
+            raise ReproducibilityMismatchError(
+                f"Implementation git commit changed since {context_label}: saved={exp_git!r}, current={act_git!r}"
+            )
+        exp_dirty = expected_meta.get("implementation_git_dirty")
+        act_dirty = actual_meta.get("implementation_git_dirty")
+        if exp_dirty is not None and act_dirty is not None and exp_dirty != act_dirty:
+            raise ReproducibilityMismatchError(
+                f"Git working-tree dirty state changed since {context_label}: saved={exp_dirty!r}, current={act_dirty!r}"
+            )
+
+
+def _is_valid_sha256_or_marker(val: Any, allow_hash_failure_marker: bool) -> bool:
+    if not isinstance(val, str):
+        return False
+    if val.startswith(HASH_FAILURE_PREFIX):
+        return allow_hash_failure_marker and len(val) > len(HASH_FAILURE_PREFIX)
+    return len(val) == 64 and all(c in "0123456789abcdefABCDEF" for c in val)
+
+
+def validate_window_audit_record_v21(
+    rec: Dict[str, Any],
+    num_updates: Optional[int] = None,
+    allow_hash_failure_marker: bool = False,
+) -> None:
+    """Strictly validates Schema v2.1 (11 required + 13 conditional = 24 fields)."""
+    if not isinstance(rec, dict):
+        raise AuditSchemaValidationError(f"Audit record must be dict, got {type(rec).__name__}")
+    actual_keys = set(rec.keys())
+    if actual_keys != AUDIT_ALL_24_KEYS:
+        missing = sorted(AUDIT_ALL_24_KEYS - actual_keys)
+        extra = sorted(actual_keys - AUDIT_ALL_24_KEYS)
+        raise AuditSchemaValidationError(
+            f"Schema v2.1 key set mismatch (expected exact 24 keys): missing={missing}, extra={extra}"
+        )
+    if rec["schema_version"] != AUDIT_SCHEMA_VERSION:
+        raise AuditSchemaValidationError(f"Invalid schema_version={rec['schema_version']!r}")
+    if not isinstance(rec["run_id"], str) or not rec["run_id"]:
+        raise AuditSchemaValidationError("run_id must be a non-empty string")
+    w = rec["window_idx"]
+    if not isinstance(w, int) or isinstance(w, bool) or w < 0:
+        raise AuditSchemaValidationError(f"Invalid window_idx={w!r}")
+    for ts_key in ("timestamp_utc_start", "timestamp_utc_end"):
+        if not isinstance(rec[ts_key], str) or not rec[ts_key]:
+            raise AuditSchemaValidationError(f"{ts_key} must be non-empty ISO-8601 string")
+
+    reason = rec["arm3_decision_reason"]
+    if reason not in CLOSED_DECISION_REASONS:
+        raise AuditSchemaValidationError(f"Invalid arm3_decision_reason={reason!r}")
+    flag = rec["arm3_acceptance_flag"]
+    promoted = rec["candidate_promoted"]
+    if not isinstance(promoted, bool):
+        raise AuditSchemaValidationError(f"candidate_promoted must be bool, got {promoted!r}")
+    if flag is not None and not isinstance(flag, bool):
+        raise AuditSchemaValidationError(f"arm3_acceptance_flag must be bool|None, got {flag!r}")
+
+    f_stage = rec["failure_stage"]
+    f_msg = rec["failure_message"]
+    num_status = rec["arm3_numerical_status"]
+    num_fail = rec["arm3_numerical_failure_reason"]
+    o_before = rec["arm3_live_optimizer_hash_before"]
+    o_after = rec["arm3_live_optimizer_hash_after"]
+    cache_hit = rec["live_error_cache_hit"]
+
+    if not _is_valid_sha256_or_marker(rec["arm3_live_model_hash_before"], allow_hash_failure_marker):
+        raise AuditSchemaValidationError(f"Invalid arm3_live_model_hash_before={rec['arm3_live_model_hash_before']!r}")
+    if not _is_valid_sha256_or_marker(rec["arm3_live_model_hash_after"], allow_hash_failure_marker):
+        raise AuditSchemaValidationError(f"Invalid arm3_live_model_hash_after={rec['arm3_live_model_hash_after']!r}")
+
+    if reason == "gate_accept":
+        if flag is not True or promoted is not True or num_status != "SUCCESS_FINITE" or f_stage is not None or f_msg is not None or num_fail is not None:
+            raise AuditSchemaValidationError("Inconsistent fields for gate_accept")
+    elif reason == "gate_reject":
+        if flag is not False or promoted is not False or num_status != "SUCCESS_FINITE" or f_stage is not None or f_msg is not None or num_fail is not None:
+            raise AuditSchemaValidationError("Inconsistent fields for gate_reject")
+    elif reason == "numerical_guard":
+        if flag is not None or promoted is not False or f_stage != "numerical_guard" or not f_msg or not num_fail or not isinstance(num_status, str) or num_status == "SUCCESS_FINITE":
+            raise AuditSchemaValidationError("Inconsistent fields for numerical_guard")
+    elif reason == "gate_error":
+        if flag is not None or promoted is not False or f_stage not in (CLOSED_FAILURE_STAGES - {"numerical_guard", "unexpected"}) or not f_msg:
+            raise AuditSchemaValidationError("Inconsistent fields for gate_error")
+    elif reason == "prediction_only":
+        if flag is not None or promoted is not False or num_status is not None or f_stage is not None or f_msg is not None or num_fail is not None or o_before is not None or o_after is not None or cache_hit is not None:
+            raise AuditSchemaValidationError("Inconsistent fields for prediction_only")
+    elif reason == "unexpected_incomplete":
+        if flag is not None or promoted is not False or f_stage != "unexpected" or not f_msg:
+            raise AuditSchemaValidationError("Inconsistent fields for unexpected_incomplete")
+
+    # Conditional optimizer hashes required whenever non-terminal
+    is_non_terminal = (reason != "prediction_only") if num_updates is None else (w < num_updates)
+    if is_non_terminal:
+        if not _is_valid_sha256_or_marker(o_before, allow_hash_failure_marker) or not _is_valid_sha256_or_marker(o_after, allow_hash_failure_marker):
+            raise AuditSchemaValidationError("Non-terminal window missing valid optimizer hashes")
+    else:
+        if reason == "prediction_only" and (o_before is not None or o_after is not None):
+            raise AuditSchemaValidationError("prediction_only window must have null optimizer hashes")
+
+    if cache_hit is not None and not isinstance(cache_hit, bool):
+        raise AuditSchemaValidationError("live_error_cache_hit must be bool|None")
+
+    gate_float_keys = ("gate_delta_r", "gate_ucb_r", "gate_ucb_max_group", "gate_ucb_d", "gate_z_obf")
+    gate_all_keys = gate_float_keys + ("gate_worst_group", "gate_rejection_reasons")
+    gate_must_be_populated = reason in ("gate_accept", "gate_reject") or (
+        reason == "gate_error" and f_stage == "promotion_failure"
+    )
+    gate_optional_all_or_none = reason == "gate_error" and f_stage in (
+        "fatal_rollback_corruption",
+        "hash_capture",
+    )
+    if gate_must_be_populated or (gate_optional_all_or_none and any(rec[gk] is not None for gk in gate_all_keys)):
+        for gk in gate_float_keys:
+            val = rec[gk]
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(float(val)):
+                raise AuditSchemaValidationError(f"Gate float field '{gk}' invalid: {val!r}")
+        if not isinstance(rec["gate_worst_group"], str) or not rec["gate_worst_group"]:
+            raise AuditSchemaValidationError("gate_worst_group must be non-empty string")
+        reasons = rec["gate_rejection_reasons"]
+        if not isinstance(reasons, list) or not all(isinstance(item, str) for item in reasons):
+            raise AuditSchemaValidationError("gate_rejection_reasons must be list[str]")
+        if reason == "gate_accept" and reasons:
+            raise AuditSchemaValidationError("gate_accept must have empty gate_rejection_reasons")
+        if reason == "gate_reject" and not reasons:
+            raise AuditSchemaValidationError("gate_reject must have non-empty gate_rejection_reasons")
+    elif reason in ("numerical_guard", "prediction_only", "unexpected_incomplete") or f_stage in (
+        "sentinel_inference",
+        "gate_evaluation",
+        "fatal_rollback_corruption",
+        "hash_capture",
+    ):
+        for gk in gate_all_keys:
+            if rec[gk] is not None:
+                raise AuditSchemaValidationError(f"Gate field '{gk}' must be null when gate did not produce a decision")
+
+    try:
+        json.dumps(rec, allow_nan=False)
+    except ValueError as exc:
+        raise AuditSchemaValidationError(f"Non-finite value in audit record: {exc}") from exc
+
+
+class WindowAuditContext:
+    """In-memory coordinator enforcing single finalization and exact 24-key Schema v2.1 output."""
+
+    def __init__(self, record: Dict[str, Any], pre_hash_error: Optional[Exception] = None):
+        self.record = record
+        self._pre_hash_error = pre_hash_error
+        self._finalized = False
+
+    @classmethod
+    def initialize(
+        cls,
+        run_id: str,
+        window_idx: int,
+        is_terminal: bool,
+        arm3_manager: AtomicCandidateManager,
+    ) -> "WindowAuditContext":
+        m_before, m_err = _capture_hash_or_marker(lambda mgr: mgr.get_live_model_hash(), arm3_manager)
+        o_before: Optional[str] = None
+        o_err: Optional[Exception] = None
+        if not is_terminal:
+            o_before, o_err = _capture_hash_or_marker(lambda mgr: mgr.get_live_optimizer_hash(), arm3_manager)
+        pre_err = m_err or o_err
+        record: Dict[str, Any] = {
+            "schema_version": AUDIT_SCHEMA_VERSION,
+            "run_id": run_id,
+            "window_idx": window_idx,
+            "timestamp_utc_start": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc_end": None,
+            "arm3_acceptance_flag": None,
+            "arm3_decision_reason": "prediction_only" if is_terminal else None,
+            "candidate_promoted": False,
+            "arm3_numerical_status": None,
+            "arm3_live_model_hash_before": m_before,
+            "arm3_live_model_hash_after": None,
+            "arm3_live_optimizer_hash_before": o_before,
+            "arm3_live_optimizer_hash_after": None,
+            "failure_stage": None,
+            "failure_message": None,
+            "gate_delta_r": None,
+            "gate_ucb_r": None,
+            "gate_ucb_max_group": None,
+            "gate_worst_group": None,
+            "gate_ucb_d": None,
+            "gate_z_obf": None,
+            "gate_rejection_reasons": None,
+            "live_error_cache_hit": None,
+            "arm3_numerical_failure_reason": None,
+        }
+        ctx = cls(record=record, pre_hash_error=pre_err)
+        if pre_err is not None:
+            ctx.mark_gate_error("hash_capture", f"Pre-window hash capture failed: {pre_err}")
+        return ctx
+
+    def mark_numerical_guard(self, failure_reason: Optional[str]) -> None:
+        reason_text = (failure_reason or "Non-finite adaptation status")[:1000]
+        self.record.update({
+            "arm3_acceptance_flag": None,
+            "arm3_decision_reason": "numerical_guard",
+            "candidate_promoted": False,
+            "failure_stage": "numerical_guard",
+            "failure_message": reason_text,
+            "arm3_numerical_failure_reason": reason_text,
+        })
+
+    def mark_gate_decision(self, gate_result: Any, cache_hit: bool) -> None:
+        self.record.update({
+            "gate_delta_r": float(gate_result.delta_r),
+            "gate_ucb_r": float(gate_result.ucb_r),
+            "gate_ucb_max_group": float(gate_result.ucb_max_group),
+            "gate_worst_group": str(gate_result.worst_group),
+            "gate_ucb_d": float(gate_result.ucb_d),
+            "gate_z_obf": float(gate_result.z_obf),
+            "gate_rejection_reasons": list(gate_result.rejection_reasons),
+            "live_error_cache_hit": bool(cache_hit),
+        })
+
+    def mark_promoted(self) -> None:
+        self.record.update({
+            "arm3_acceptance_flag": True,
+            "arm3_decision_reason": "gate_accept",
+            "candidate_promoted": True,
+            "failure_stage": None,
+            "failure_message": None,
+        })
+
+    def mark_rejected(self) -> None:
+        self.record.update({
+            "arm3_acceptance_flag": False,
+            "arm3_decision_reason": "gate_reject",
+            "candidate_promoted": False,
+            "failure_stage": None,
+            "failure_message": None,
+        })
+
+    def mark_gate_error(
+        self,
+        failure_stage: str,
+        failure_message: str,
+        cache_hit: Optional[bool] = None,
+    ) -> None:
+        update: Dict[str, Any] = {
+            "arm3_acceptance_flag": None,
+            "arm3_decision_reason": "gate_error",
+            "candidate_promoted": False,
+            "failure_stage": failure_stage,
+            "failure_message": str(failure_message)[:1000],
+        }
+        if cache_hit is not None:
+            update["live_error_cache_hit"] = bool(cache_hit)
+        self.record.update(update)
+
+    def mark_unexpected_incomplete(self, message: str) -> None:
+        self.record.update({
+            "arm3_acceptance_flag": None,
+            "arm3_decision_reason": "unexpected_incomplete",
+            "candidate_promoted": False,
+            "failure_stage": "unexpected",
+            "failure_message": str(message)[:1000],
+        })
+
+    def finalize_window_record(
+        self,
+        arm3_manager: AtomicCandidateManager,
+        arm3_model: nn.Module,
+        arm3_optimizer: torch.optim.Optimizer,
+        is_terminal: bool,
+        num_updates: Optional[int] = None,
+        allow_hash_failure_for_incident: bool = False,
+    ) -> Tuple[Dict[str, Any], Optional[Exception]]:
+        if self._finalized:
+            raise RuntimeError(
+                f"WindowAuditContext double-finalization blocked at window_idx={self.record.get('window_idx')}"
+            )
+        self._finalized = True
+
+        m_after, m_after_err = _capture_hash_or_marker(
+            lambda m: arm3_manager.get_live_model_hash() if m is arm3_manager.live_model else compute_model_parameter_hash(m),
+            arm3_model,
+        )
+        o_after: Optional[str] = None
+        o_after_err: Optional[Exception] = None
+        if not is_terminal:
+            o_after, o_after_err = _capture_hash_or_marker(
+                lambda o: arm3_manager.get_live_optimizer_hash() if o is arm3_manager.live_optimizer else compute_optimizer_state_hash(o),
+                arm3_optimizer,
+            )
+
+        self.record["arm3_live_model_hash_after"] = m_after
+        self.record["arm3_live_optimizer_hash_after"] = o_after
+        self.record["timestamp_utc_end"] = datetime.now(timezone.utc).isoformat()
+
+        hash_err = self._pre_hash_error or m_after_err or o_after_err
+        if hash_err is not None and self.record.get("failure_stage") != "fatal_rollback_corruption":
+            self.mark_gate_error("hash_capture", f"Hash capture failed: {hash_err}")
+
+        if self.record.get("arm3_decision_reason") is None:
+            self.mark_unexpected_incomplete("Finalizer reached without arm3_decision_reason set")
+
+        validate_window_audit_record_v21(
+            self.record,
+            num_updates=num_updates,
+            allow_hash_failure_marker=(allow_hash_failure_for_incident or hash_err is not None),
+        )
+        return dict(self.record), hash_err
+
+
+def _capture_verified_hashes(
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+) -> Dict[str, str]:
+    pairs = (
+        ("arm1_param_hash", compute_model_parameter_hash, arm1_model),
+        ("arm2_model_hash", compute_model_parameter_hash, arm2_model),
+        ("arm3_model_hash", compute_model_parameter_hash, arm3_model),
+        ("arm2_optimizer_hash", compute_optimizer_state_hash, arm2_optimizer),
+        ("arm3_optimizer_hash", compute_optimizer_state_hash, arm3_optimizer),
+    )
+    hashes: Dict[str, str] = {}
+    for key, fn, obj in pairs:
+        digest, exc = _capture_hash_or_marker(fn, obj)
+        if exc is not None:
+            raise HashCaptureError(f"Failed to capture {key}: {digest}") from exc
+        hashes[key] = digest
+    return hashes
+
+
+def stage_frontier_slot(
+    checkpoint_dir: Path,
+    target_slot_name: str,
+    win_idx: int,
+    run_id: str,
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    records_jsonl_lines: int,
+    records_jsonl_bytes: int,
+    records_jsonl_sha256: str,
+    audit_jsonl_lines: int,
+    audit_jsonl_bytes: int,
+    audit_jsonl_sha256: str,
+    sentinel_panel_summary: Optional[Dict[str, Any]] = None,
+    reproducibility_metadata: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, str, str, Dict[str, str]]:
+    """
+    Atomically stages the inactive frontier slot (.tmp -> fsync -> os.replace)
+    preserving D-03 model/optimizer/RNG hashes and exact JSONL byte/hash anchors.
+    """
+    _assert_model_and_optimizer_finite(arm2_model, arm2_optimizer, "Arm 2")
+    _assert_model_and_optimizer_finite(arm3_model, arm3_optimizer, "Arm 3")
+    hashes = _capture_verified_hashes(arm1_model, arm2_model, arm2_optimizer, arm3_model, arm3_optimizer)
+
+    slot_path = checkpoint_dir / target_slot_name
+    payload = {
+        "schema_version": AUDIT_SCHEMA_VERSION,
+        "frontier_slot": target_slot_name,
+        "arm1_param_hash": hashes["arm1_param_hash"],
+        "arm2_state": _extract_adaptable_state_dict(arm2_model),
+        "arm2_opt_state": arm2_optimizer.state_dict(),
+        "arm3_state": _extract_adaptable_state_dict(arm3_model),
+        "arm3_opt_state": arm3_optimizer.state_dict(),
+        "rng_state": capture_full_rng_state(),
+        "records_jsonl_lines": records_jsonl_lines,
+        "records_jsonl_bytes": records_jsonl_bytes,
+        "records_jsonl_sha256": records_jsonl_sha256,
+        "audit_jsonl_lines": audit_jsonl_lines,
+        "audit_jsonl_bytes": audit_jsonl_bytes,
+        "audit_jsonl_sha256": audit_jsonl_sha256,
+        "window_idx": win_idx,
+        "optimizer_policy_id": OPTIMIZER_POLICY_ID,
+        "arm2_model_hash": hashes["arm2_model_hash"],
+        "arm3_model_hash": hashes["arm3_model_hash"],
+        "arm2_optimizer_hash": hashes["arm2_optimizer_hash"],
+        "arm3_optimizer_hash": hashes["arm3_optimizer_hash"],
+        "run_id": run_id,
+        "sentinel_panel_summary": sentinel_panel_summary,
+        "reproducibility_metadata": reproducibility_metadata,
+    }
+    _atomic_torch_save(slot_path, payload)
+    slot_sha256 = compute_sha256(slot_path)
+    return slot_path, target_slot_name, slot_sha256, hashes
 
 
 def save_verified_checkpoint(
@@ -503,116 +1260,566 @@ def save_verified_checkpoint(
     arm3_optimizer: torch.optim.Optimizer,
     rec_lines_cnt: int,
     sentinel_panel_summary: Optional[Dict[str, Any]] = None,
+    records_jsonl_bytes: int = 0,
+    records_jsonl_sha256: str = "",
+    audit_jsonl_lines: int = 0,
+    audit_jsonl_bytes: int = 0,
+    audit_jsonl_sha256: str = "",
+    reproducibility_metadata: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Path, Dict[str, str]]:
-    """
-    Atomically serializes verified model + optimizer state together with integrity hashes (D-03).
-    Fails closed if parameters/optimizer states are non-finite or hash capture fails.
-    """
-    _assert_model_and_optimizer_finite(arm2_model, arm2_optimizer, "Arm 2")
-    _assert_model_and_optimizer_finite(arm3_model, arm3_optimizer, "Arm 3")
-
-    hashes = {
-        "arm1_param_hash": compute_model_parameter_hash(arm1_model),
-        "arm2_model_hash": compute_model_parameter_hash(arm2_model),
-        "arm3_model_hash": compute_model_parameter_hash(arm3_model),
-        "arm2_optimizer_hash": compute_optimizer_state_hash(arm2_optimizer),
-        "arm3_optimizer_hash": compute_optimizer_state_hash(arm3_optimizer),
-    }
-
+    """Archival milestone helper; atomically writes state_win_{win_idx:04d}.pt and pointer."""
     state_filename = f"state_win_{win_idx:04d}.pt"
-    state_path = checkpoint_dir / state_filename
-    tmp_state_path = checkpoint_dir / f".{state_filename}.tmp"
-
-    payload = {
-        "arm1_param_hash": hashes["arm1_param_hash"],
-        "arm2_state": _extract_adaptable_state_dict(arm2_model),
-        "arm2_opt_state": arm2_optimizer.state_dict(),
-        "arm3_state": _extract_adaptable_state_dict(arm3_model),
-        "arm3_opt_state": arm3_optimizer.state_dict(),
-        "rng_state": capture_full_rng_state(),
-        "records_jsonl_lines": rec_lines_cnt,
-        "window_idx": win_idx,
-        "optimizer_policy_id": OPTIMIZER_POLICY_ID,
-        "arm2_model_hash": hashes["arm2_model_hash"],
-        "arm3_model_hash": hashes["arm3_model_hash"],
-        "arm2_optimizer_hash": hashes["arm2_optimizer_hash"],
-        "arm3_optimizer_hash": hashes["arm3_optimizer_hash"],
-        "run_id": run_id,
-        "sentinel_panel_summary": sentinel_panel_summary,
-    }
-    torch.save(payload, tmp_state_path)
-    os.replace(tmp_state_path, state_path)
-
+    state_path, _, state_sha256, hashes = stage_frontier_slot(
+        checkpoint_dir=checkpoint_dir,
+        target_slot_name=state_filename,
+        win_idx=win_idx,
+        run_id=run_id,
+        arm1_model=arm1_model,
+        arm2_model=arm2_model,
+        arm2_optimizer=arm2_optimizer,
+        arm3_model=arm3_model,
+        arm3_optimizer=arm3_optimizer,
+        records_jsonl_lines=rec_lines_cnt,
+        records_jsonl_bytes=records_jsonl_bytes,
+        records_jsonl_sha256=records_jsonl_sha256,
+        audit_jsonl_lines=audit_jsonl_lines,
+        audit_jsonl_bytes=audit_jsonl_bytes,
+        audit_jsonl_sha256=audit_jsonl_sha256,
+        sentinel_panel_summary=sentinel_panel_summary,
+        reproducibility_metadata=reproducibility_metadata,
+    )
     _atomic_write_json(
         checkpoint_pointer,
         {
+            "schema_version": AUDIT_SCHEMA_VERSION,
             "completed_window_idx": win_idx,
             "state_file": state_filename,
+            "state_file_sha256": state_sha256,
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "run_id": run_id,
             "optimizer_policy_id": OPTIMIZER_POLICY_ID,
             "arm3_model_hash": hashes["arm3_model_hash"],
             "arm3_optimizer_hash": hashes["arm3_optimizer_hash"],
+            "records_jsonl_lines": rec_lines_cnt,
+            "records_jsonl_bytes": records_jsonl_bytes,
+            "records_jsonl_sha256": records_jsonl_sha256,
+            "audit_jsonl_lines": audit_jsonl_lines,
+            "audit_jsonl_bytes": audit_jsonl_bytes,
+            "audit_jsonl_sha256": audit_jsonl_sha256,
+            "reproducibility_metadata": reproducibility_metadata,
         },
     )
     return state_path, hashes
 
 
-def load_and_verify_checkpoint(
+def next_frontier_slot(active_slot: Optional[str]) -> str:
+    return FRONTIER_SLOTS[1] if active_slot == FRONTIER_SLOTS[0] else FRONTIER_SLOTS[0]
+
+
+def stage_and_prepare_wal_transaction(
+    checkpoint_dir: Path,
+    records_jsonl: Path,
+    audit_jsonl: Path,
+    win_idx: int,
+    num_windows: int,
+    checkpoint_interval: int,
+    run_id: str,
+    active_slot: Optional[str],
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    pending_stream_payload_utf8: str,
+    audit_record: Dict[str, Any],
+    reproducibility_metadata: Dict[str, Any],
+    sentinel_panel_summary: Optional[Dict[str, Any]] = None,
+    halt_gate_error_payload: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """T5 (CHECKPOINT_STAGED) -> T6 (WAL_PREPARED): durable commit intent point."""
+    validate_window_audit_record_v21(audit_record, allow_hash_failure_marker=False)
+    pending_audit_payload_utf8 = json.dumps(audit_record, allow_nan=False) + "\n"
+    stream_bytes = pending_stream_payload_utf8.encode("utf-8")
+    audit_bytes = pending_audit_payload_utf8.encode("utf-8")
+
+    expected_pre_r = 0 if win_idx == 0 else records_jsonl.stat().st_size if records_jsonl.exists() else 0
+    expected_pre_a = 0 if win_idx == 0 else audit_jsonl.stat().st_size if audit_jsonl.exists() else 0
+    pre_r_size, pre_r_sha, pre_r_lines, post_r_size, post_r_sha, post_r_lines = _compute_post_append_digest(
+        records_jsonl, expected_pre_r, stream_bytes
+    )
+    pre_a_size, pre_a_sha, pre_a_lines, post_a_size, post_a_sha, post_a_lines = _compute_post_append_digest(
+        audit_jsonl, expected_pre_a, audit_bytes
+    )
+
+    target_slot = next_frontier_slot(active_slot)
+    _, _, target_slot_sha256, hashes = stage_frontier_slot(
+        checkpoint_dir=checkpoint_dir,
+        target_slot_name=target_slot,
+        win_idx=win_idx,
+        run_id=run_id,
+        arm1_model=arm1_model,
+        arm2_model=arm2_model,
+        arm2_optimizer=arm2_optimizer,
+        arm3_model=arm3_model,
+        arm3_optimizer=arm3_optimizer,
+        records_jsonl_lines=post_r_lines,
+        records_jsonl_bytes=post_r_size,
+        records_jsonl_sha256=post_r_sha,
+        audit_jsonl_lines=post_a_lines,
+        audit_jsonl_bytes=post_a_size,
+        audit_jsonl_sha256=post_a_sha,
+        sentinel_panel_summary=sentinel_panel_summary,
+        reproducibility_metadata=reproducibility_metadata,
+    )
+
+    is_milestone = ((win_idx + 1) % checkpoint_interval == 0) or (win_idx == num_windows - 1)
+    wal_payload: Dict[str, Any] = {
+        "schema_version": AUDIT_SCHEMA_VERSION,
+        "wal_state": "PREPARED",
+        "run_id": run_id,
+        "window_idx": win_idx,
+        "prev_window_idx": win_idx - 1,
+        "prev_slot": active_slot,
+        "target_slot": target_slot,
+        "target_slot_sha256": target_slot_sha256,
+        "arm3_model_hash": hashes["arm3_model_hash"],
+        "arm3_optimizer_hash": hashes["arm3_optimizer_hash"],
+        "optimizer_policy_id": OPTIMIZER_POLICY_ID,
+        "is_milestone_window": is_milestone,
+        "milestone_state_file": f"state_win_{win_idx:04d}.pt" if is_milestone else None,
+        "pre_records_bytes": pre_r_size,
+        "pre_records_lines": pre_r_lines,
+        "pre_records_sha256": pre_r_sha,
+        "post_records_bytes": post_r_size,
+        "post_records_lines": post_r_lines,
+        "post_records_sha256": post_r_sha,
+        "pending_stream_payload_utf8": pending_stream_payload_utf8,
+        "pre_audit_bytes": pre_a_size,
+        "pre_audit_lines": pre_a_lines,
+        "pre_audit_sha256": pre_a_sha,
+        "post_audit_bytes": post_a_size,
+        "post_audit_lines": post_a_lines,
+        "post_audit_sha256": post_a_sha,
+        "pending_audit_payload_utf8": pending_audit_payload_utf8,
+        "reproducibility_metadata": reproducibility_metadata,
+        "halt_gate_error_payload": halt_gate_error_payload,
+        "prepared_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    _atomic_write_json(checkpoint_dir / WAL_FILENAME, wal_payload)
+    return wal_payload
+
+
+def append_wal_logs_and_fsync(
+    records_jsonl: Path,
+    audit_jsonl: Path,
+    wal_payload: Dict[str, Any],
+) -> None:
+    """T7 (AUDIT_AND_STREAM_APPENDED): idempotently truncates tail and fsyncs both JSONLs."""
+    r_size, r_lines, r_sha = _truncate_append_and_fsync(
+        records_jsonl,
+        wal_payload["pre_records_bytes"],
+        wal_payload["pre_records_sha256"],
+        wal_payload["pending_stream_payload_utf8"],
+    )
+    if (r_size, r_lines, r_sha) != (
+        wal_payload["post_records_bytes"],
+        wal_payload["post_records_lines"],
+        wal_payload["post_records_sha256"],
+    ):
+        raise WS06IntegrityError("records_jsonl post-append verification mismatch against WAL")
+
+    a_size, a_lines, a_sha = _truncate_append_and_fsync(
+        audit_jsonl,
+        wal_payload["pre_audit_bytes"],
+        wal_payload["pre_audit_sha256"],
+        wal_payload["pending_audit_payload_utf8"],
+    )
+    if (a_size, a_lines, a_sha) != (
+        wal_payload["post_audit_bytes"],
+        wal_payload["post_audit_lines"],
+        wal_payload["post_audit_sha256"],
+    ):
+        raise WS06IntegrityError("audit_jsonl post-append verification mismatch against WAL")
+
+
+def commit_wal_frontier_pointer(
+    checkpoint_dir: Path,
+    checkpoint_pointer: Path,
+    wal_payload: Dict[str, Any],
+) -> None:
+    """T8a/b: Atomically updates checkpoint_latest.json, optional milestone snapshot, and halt marker."""
+    pointer_payload = {
+        "schema_version": AUDIT_SCHEMA_VERSION,
+        "completed_window_idx": wal_payload["window_idx"],
+        "state_file": wal_payload["target_slot"],
+        "state_file_sha256": wal_payload["target_slot_sha256"],
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "run_id": wal_payload["run_id"],
+        "optimizer_policy_id": wal_payload["optimizer_policy_id"],
+        "arm3_model_hash": wal_payload["arm3_model_hash"],
+        "arm3_optimizer_hash": wal_payload["arm3_optimizer_hash"],
+        "records_jsonl_bytes": wal_payload["post_records_bytes"],
+        "records_jsonl_lines": wal_payload["post_records_lines"],
+        "records_jsonl_sha256": wal_payload["post_records_sha256"],
+        "audit_jsonl_bytes": wal_payload["post_audit_bytes"],
+        "audit_jsonl_lines": wal_payload["post_audit_lines"],
+        "audit_jsonl_sha256": wal_payload["post_audit_sha256"],
+        "milestone_state_file": wal_payload.get("milestone_state_file"),
+        "reproducibility_metadata": wal_payload.get("reproducibility_metadata"),
+    }
+    _atomic_write_json(checkpoint_pointer, pointer_payload)
+
+    milestone_name = wal_payload.get("milestone_state_file")
+    if wal_payload.get("is_milestone_window") and milestone_name:
+        slot_bytes = (checkpoint_dir / wal_payload["target_slot"]).read_bytes()
+        if _compute_bytes_sha256(slot_bytes) != wal_payload["target_slot_sha256"]:
+            raise WS06IntegrityError("Frontier slot digest changed before archival milestone copy")
+        _atomic_write_bytes(checkpoint_dir / milestone_name, slot_bytes)
+
+    halt_payload = wal_payload.get("halt_gate_error_payload")
+    if halt_payload is not None:
+        _atomic_write_json(checkpoint_dir / GATE_ERROR_HALT_FILENAME, halt_payload)
+
+
+def mark_wal_committed(checkpoint_dir: Path, wal_payload: Dict[str, Any]) -> None:
+    """T8c (WINDOW_COMPLETE): Marks txn_wal.json COMMITTED once pointer + JSONLs agree."""
+    committed = dict(wal_payload)
+    committed["wal_state"] = "COMMITTED"
+    committed["committed_utc"] = datetime.now(timezone.utc).isoformat()
+    _atomic_write_json(checkpoint_dir / WAL_FILENAME, committed)
+
+
+def commit_window_transaction(
     checkpoint_dir: Path,
     checkpoint_pointer: Path,
     records_jsonl: Path,
+    audit_jsonl: Path,
+    win_idx: int,
     num_windows: int,
+    checkpoint_interval: int,
+    run_id: str,
+    active_slot: Optional[str],
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    pending_stream_payload_utf8: str,
+    audit_record: Dict[str, Any],
+    reproducibility_metadata: Dict[str, Any],
+    sentinel_panel_summary: Optional[Dict[str, Any]] = None,
+    halt_gate_error_payload: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Dict[str, str]]:
+    """Executes atomic per-window WAL two-phase commit T5 -> T8."""
+    wal_payload = stage_and_prepare_wal_transaction(
+        checkpoint_dir=checkpoint_dir,
+        records_jsonl=records_jsonl,
+        audit_jsonl=audit_jsonl,
+        win_idx=win_idx,
+        num_windows=num_windows,
+        checkpoint_interval=checkpoint_interval,
+        run_id=run_id,
+        active_slot=active_slot,
+        arm1_model=arm1_model,
+        arm2_model=arm2_model,
+        arm2_optimizer=arm2_optimizer,
+        arm3_model=arm3_model,
+        arm3_optimizer=arm3_optimizer,
+        pending_stream_payload_utf8=pending_stream_payload_utf8,
+        audit_record=audit_record,
+        reproducibility_metadata=reproducibility_metadata,
+        sentinel_panel_summary=sentinel_panel_summary,
+        halt_gate_error_payload=halt_gate_error_payload,
+    )
+    append_wal_logs_and_fsync(records_jsonl=records_jsonl, audit_jsonl=audit_jsonl, wal_payload=wal_payload)
+    commit_wal_frontier_pointer(
+        checkpoint_dir=checkpoint_dir, checkpoint_pointer=checkpoint_pointer, wal_payload=wal_payload
+    )
+    mark_wal_committed(checkpoint_dir=checkpoint_dir, wal_payload=wal_payload)
+    return wal_payload["target_slot"], {
+        "arm3_model_hash": wal_payload["arm3_model_hash"],
+        "arm3_optimizer_hash": wal_payload["arm3_optimizer_hash"],
+    }
+
+
+def commit_and_handle_window_outcome(
+    checkpoint_dir: Path,
+    checkpoint_pointer: Path,
+    records_jsonl: Path,
+    audit_jsonl: Path,
+    win_idx: int,
+    num_windows: int,
+    checkpoint_interval: int,
+    run_id: str,
+    active_slot: Optional[str],
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    pending_stream_payload_utf8: str,
+    audit_record: Dict[str, Any],
+    reproducibility_metadata: Dict[str, Any],
+    sentinel_panel_summary: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Dict[str, str]]:
+    """Commits the finalized window via WAL and enforces U-06 Option A Commit-Then-Halt on gate_error."""
+    reason = audit_record.get("arm3_decision_reason")
+    halt_payload: Optional[Dict[str, Any]] = None
+    if reason == "gate_error":
+        halt_payload = {
+            "halt_type": GATE_ERROR_HALT_FILENAME,
+            "run_id": run_id,
+            "halted_window_idx": win_idx,
+            "next_window_idx": win_idx + 1,
+            "failure_stage": audit_record.get("failure_stage"),
+            "failure_message": audit_record.get("failure_message"),
+            "committed_checkpoint_window_idx": win_idx,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "reproducibility_metadata": reproducibility_metadata,
+        }
+
+    new_slot, hashes = commit_window_transaction(
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_pointer=checkpoint_pointer,
+        records_jsonl=records_jsonl,
+        audit_jsonl=audit_jsonl,
+        win_idx=win_idx,
+        num_windows=num_windows,
+        checkpoint_interval=checkpoint_interval,
+        run_id=run_id,
+        active_slot=active_slot,
+        arm1_model=arm1_model,
+        arm2_model=arm2_model,
+        arm2_optimizer=arm2_optimizer,
+        arm3_model=arm3_model,
+        arm3_optimizer=arm3_optimizer,
+        pending_stream_payload_utf8=pending_stream_payload_utf8,
+        audit_record=audit_record,
+        reproducibility_metadata=reproducibility_metadata,
+        sentinel_panel_summary=sentinel_panel_summary,
+        halt_gate_error_payload=halt_payload,
+    )
+
+    if reason == "gate_error":
+        raise RecoverableGateErrorHalt(
+            f"U-06 Option A Commit-Then-Halt at window {win_idx} "
+            f"(failure_stage={audit_record.get('failure_stage')!r}, run_id={run_id}): "
+            f"window committed durably with RUN_HALTED_GATE_ERROR marker; halted before window {win_idx + 1}."
+        )
+    return new_slot, hashes
+
+
+def write_fatal_corruption_quarantine(
+    checkpoint_dir: Path,
+    run_id: str,
+    win_idx: int,
+    arm_label: str,
+    error: BaseException,
+    diagnostic_audit_record: Optional[Dict[str, Any]],
+    reproducibility_metadata: Dict[str, Any],
+) -> None:
+    """
+    Quarantines FatalRollbackCorruptionError without calling discard_candidate()
+    and without modifying active frontier slots or JSONL audit/stream logs.
+    """
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    incident_payload = {
+        "halt_type": CORRUPTION_HALT_LOCK_FILENAME,
+        "run_id": run_id,
+        "window_idx": win_idx,
+        "arm_label": arm_label,
+        "error_type": type(error).__name__,
+        "error_message": str(error),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "diagnostic_audit_record": diagnostic_audit_record,
+        "reproducibility_metadata": reproducibility_metadata,
+    }
+    _atomic_write_json(checkpoint_dir / FATAL_INCIDENT_FILENAME, incident_payload)
+    _atomic_write_json(
+        checkpoint_dir / CORRUPTION_HALT_LOCK_FILENAME,
+        {
+            "locked": True,
+            "run_id": run_id,
+            "window_idx": win_idx,
+            "arm_label": arm_label,
+            "incident_file": FATAL_INCIDENT_FILENAME,
+            "timestamp_utc": incident_payload["timestamp_utc"],
+        },
+    )
+
+
+def scan_window_audit_log(
+    audit_jsonl_path: Path,
+    expected_run_id: str,
+    committed_win: int,
+    num_windows: int,
+    num_updates: int,
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Parses and validates all records in window_audit_records.jsonl against
+    Schema v2.1, run_id, contiguity [0..committed_win], and hash-chain invariants.
+    """
+    if not audit_jsonl_path.exists():
+        if committed_win >= 0:
+            raise MissingAuditRecordError(f"Missing committed audit log: {audit_jsonl_path}")
+        return {}
+
+    records_by_win: Dict[int, Dict[str, Any]] = {}
+    with open(audit_jsonl_path, "r", encoding="utf-8") as fh:
+        for line_num, raw_line in enumerate(fh, start=1):
+            stripped = raw_line.rstrip("\r\n")
+            if not stripped:
+                raise AuditLogCorruptionError(f"Blank/corrupt line {line_num} in {audit_jsonl_path}")
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError as je:
+                raise AuditLogCorruptionError(
+                    f"Malformed JSON at line {line_num} of {audit_jsonl_path}: {je}"
+                ) from je
+            if not isinstance(rec, dict):
+                raise AuditLogCorruptionError(f"Non-object JSON at line {line_num} of {audit_jsonl_path}")
+            if rec.get("run_id") != expected_run_id:
+                raise RunIdMismatchError(
+                    f"Audit log run_id mismatch at line {line_num}: expected={expected_run_id!r}, got={rec.get('run_id')!r}"
+                )
+            validate_window_audit_record_v21(rec, num_updates=num_updates, allow_hash_failure_marker=False)
+            w = rec["window_idx"]
+            if w > committed_win or w >= num_windows:
+                raise RecordsBeyondCheckpointError(
+                    f"Audit record for window {w} exceeds committed frontier {committed_win}"
+                )
+            if w in records_by_win:
+                raise DuplicateAuditRecordError(
+                    f"Duplicate audit record for window_idx={w} (run_id={expected_run_id})"
+                )
+            records_by_win[w] = rec
+
+    for expected_w in range(committed_win + 1):
+        if expected_w not in records_by_win:
+            raise MissingAuditRecordError(
+                f"Missing audit record for committed window_idx={expected_w} in {audit_jsonl_path}"
+            )
+        rec = records_by_win[expected_w]
+        if not rec["candidate_promoted"] and rec["arm3_live_model_hash_after"] != rec["arm3_live_model_hash_before"]:
+            raise AuditChainIntegrityError(
+                f"Unpromoted window {expected_w} altered Arm 3 model hash: "
+                f"{rec['arm3_live_model_hash_before']} != {rec['arm3_live_model_hash_after']}"
+            )
+        if not rec["candidate_promoted"] and expected_w < num_updates:
+            if rec["arm3_live_optimizer_hash_after"] != rec["arm3_live_optimizer_hash_before"]:
+                raise AuditChainIntegrityError(
+                    f"Unpromoted window {expected_w} altered Arm 3 optimizer hash"
+                )
+        if expected_w > 0:
+            prev_rec = records_by_win[expected_w - 1]
+            if rec["arm3_live_model_hash_before"] != prev_rec["arm3_live_model_hash_after"]:
+                raise AuditChainIntegrityError(
+                    f"Model hash chain break between window {expected_w - 1} and {expected_w}: "
+                    f"{prev_rec['arm3_live_model_hash_after']} != {rec['arm3_live_model_hash_before']}"
+                )
+            if expected_w < num_updates and prev_rec["arm3_live_optimizer_hash_after"] is not None:
+                if rec["arm3_live_optimizer_hash_before"] != prev_rec["arm3_live_optimizer_hash_after"]:
+                    raise AuditChainIntegrityError(
+                        f"Optimizer hash chain break between window {expected_w - 1} and {expected_w}"
+                    )
+
+    return records_by_win
+
+
+def scan_prequential_stream_log(
+    records_jsonl_path: Path,
+    committed_win: int,
+    num_clips: int,
+) -> int:
+    """Verifies JSON validity, schema keys, and exact clip-window layout up to committed_win."""
+    if not records_jsonl_path.exists():
+        if committed_win >= 0:
+            raise WS06IntegrityError(f"Missing prequential stream log: {records_jsonl_path}")
+        return 0
+    expected_windows = [
+        w
+        for w in range(committed_win + 1)
+        for _ in range(min(WINDOW_SIZE_K, max(0, num_clips - w * WINDOW_SIZE_K)))
+    ]
+    actual_lines = 0
+    with open(records_jsonl_path, "r", encoding="utf-8") as fh:
+        for line_num, raw_line in enumerate(fh, start=1):
+            stripped = raw_line.rstrip("\r\n")
+            if not stripped:
+                raise AuditLogCorruptionError(f"Blank/corrupt line {line_num} in {records_jsonl_path}")
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError as je:
+                raise AuditLogCorruptionError(
+                    f"Malformed JSON at line {line_num} of {records_jsonl_path}: {je}"
+                ) from je
+            if not isinstance(rec, dict) or not STREAM_RECORD_REQUIRED_KEYS.issubset(rec.keys()):
+                raise AuditSchemaValidationError(f"Stream record missing required keys at line {line_num}")
+            if actual_lines >= len(expected_windows):
+                if isinstance(rec.get("window_idx"), int) and rec["window_idx"] > committed_win:
+                    raise RecordsBeyondCheckpointError(
+                        f"Stream record at line {line_num} has window_idx={rec['window_idx']} > committed {committed_win}"
+                    )
+                raise RecordsBeyondCheckpointError(
+                    f"Extra stream record line {line_num} beyond expected count {len(expected_windows)}"
+                )
+            if rec["window_idx"] != expected_windows[actual_lines]:
+                raise WS06IntegrityError(
+                    f"Stream window_idx mismatch at line {line_num}: "
+                    f"expected={expected_windows[actual_lines]}, got={rec['window_idx']}"
+                )
+            actual_lines += 1
+
+    if actual_lines != len(expected_windows):
+        raise WS06IntegrityError(
+            f"Stream log truncated: expected {len(expected_windows)} lines for committed_win={committed_win}, actual={actual_lines}"
+        )
+    return actual_lines
+
+
+def _verify_and_restore_pt_payload(
+    ckpt_pt_file: Path,
+    expected_pt_sha256: Optional[str],
+    ckpt_info: Dict[str, Any],
     device: torch.device,
     arm1_model: nn.Module,
     arm2_model: nn.Module,
     arm2_optimizer: torch.optim.Optimizer,
     arm3_model: nn.Module,
     arm3_optimizer: torch.optim.Optimizer,
-) -> Tuple[int, Optional[str]]:
-    """
-    Loads checkpoint and enforces strict model/optimizer/policy/RNG integrity before resuming
-    OR returning completed-run status. Fails closed on any missing file, invalid pointer, or mismatch.
-    """
-    with open(checkpoint_pointer, "r", encoding="utf-8") as f:
-        ckpt_info = json.load(f)
-
-    last_win = ckpt_info.get("completed_window_idx", -1)
-    if not isinstance(last_win, int) or isinstance(last_win, bool) or last_win < 0 or last_win >= num_windows:
-        raise RuntimeError(
-            f"Invalid completed_window_idx={last_win!r} in {checkpoint_pointer} (expected 0 <= idx < {num_windows})"
-        )
-
-    state_file_name = ckpt_info.get("state_file")
-    if not state_file_name or not isinstance(state_file_name, str):
-        raise RuntimeError(f"Checkpoint pointer missing valid 'state_file': {ckpt_info}")
-
-    ckpt_pt_file = checkpoint_dir / state_file_name
+) -> Dict[str, Any]:
+    """Loads .pt payload, verifies file SHA-256 + internal hashes, restores states + RNG."""
     if not ckpt_pt_file.exists():
-        raise FileNotFoundError(
-            f"Checkpoint pointer references missing state file: {ckpt_pt_file}"
-        )
+        raise FileNotFoundError(f"Checkpoint state file missing: {ckpt_pt_file}")
+    if expected_pt_sha256 is not None:
+        actual_pt_sha256 = compute_sha256(ckpt_pt_file)
+        if actual_pt_sha256 != expected_pt_sha256:
+            raise WS06IntegrityError(
+                f"Checkpoint .pt file digest mismatch ({ckpt_pt_file.name}): "
+                f"expected={expected_pt_sha256}, actual={actual_pt_sha256}"
+            )
 
     saved_state = torch.load(ckpt_pt_file, map_location=device, weights_only=False)
     if not isinstance(saved_state, dict):
-        raise RuntimeError(f"Corrupt checkpoint payload type: {type(saved_state).__name__}")
+        raise WS06IntegrityError(f"Corrupt checkpoint payload type: {type(saved_state).__name__}")
 
+    last_win = ckpt_info.get("completed_window_idx", saved_state.get("window_idx"))
     if saved_state.get("window_idx") != last_win:
-        raise RuntimeError(
+        raise WS06IntegrityError(
             f"Checkpoint window mismatch: pointer={last_win}, state={saved_state.get('window_idx')}"
         )
 
     ptr_run_id = ckpt_info.get("run_id")
     state_run_id = saved_state.get("run_id")
     if not ptr_run_id or not state_run_id or ptr_run_id != state_run_id:
-        raise RuntimeError(
+        raise RunIdMismatchError(
             f"Checkpoint run_id missing or mismatch: pointer={ptr_run_id!r}, state={state_run_id!r}"
         )
 
     ptr_policy_id = ckpt_info.get("optimizer_policy_id")
     state_policy_id = saved_state.get("optimizer_policy_id")
     if state_policy_id != OPTIMIZER_POLICY_ID or (ptr_policy_id is not None and ptr_policy_id != OPTIMIZER_POLICY_ID):
-        raise RuntimeError(
+        raise WS06IntegrityError(
             f"Checkpoint optimizer_policy_id mismatch: expected '{OPTIMIZER_POLICY_ID}', "
             f"pointer={ptr_policy_id!r}, state={state_policy_id!r}"
         )
@@ -626,24 +1833,18 @@ def load_and_verify_checkpoint(
     )
     for k in required_hash_keys:
         val = saved_state.get(k)
-        if not val or not isinstance(val, str) or val.startswith("HASH_CAPTURE_FAILED:"):
-            raise RuntimeError(f"Checkpoint missing or invalid integrity hash '{k}': {val!r}")
+        if not val or not isinstance(val, str) or val.startswith(HASH_FAILURE_PREFIX):
+            raise WS06IntegrityError(f"Checkpoint missing or invalid integrity hash '{k}': {val!r}")
 
-    ptr_m3_hash = ckpt_info.get("arm3_model_hash")
-    if not ptr_m3_hash or ptr_m3_hash != saved_state["arm3_model_hash"]:
-        raise RuntimeError(
-            f"Checkpoint pointer arm3_model_hash missing/mismatch: pointer={ptr_m3_hash!r}, state={saved_state['arm3_model_hash']!r}"
-        )
-    ptr_o3_hash = ckpt_info.get("arm3_optimizer_hash")
-    if not ptr_o3_hash or ptr_o3_hash != saved_state["arm3_optimizer_hash"]:
-        raise RuntimeError(
-            f"Checkpoint pointer arm3_optimizer_hash missing/mismatch: pointer={ptr_o3_hash!r}, state={saved_state['arm3_optimizer_hash']!r}"
-        )
+    if ckpt_info.get("arm3_model_hash") != saved_state["arm3_model_hash"]:
+        raise WS06IntegrityError("Checkpoint pointer arm3_model_hash missing/mismatch")
+    if ckpt_info.get("arm3_optimizer_hash") != saved_state["arm3_optimizer_hash"]:
+        raise WS06IntegrityError("Checkpoint pointer arm3_optimizer_hash missing/mismatch")
 
     current_arm1_hash = compute_model_parameter_hash(arm1_model)
     if current_arm1_hash != saved_state["arm1_param_hash"]:
-        raise RuntimeError(
-            f"Frozen Arm 1 parameter hash mismatch on resume: expected={saved_state['arm1_param_hash']}, current={current_arm1_hash}"
+        raise WS06IntegrityError(
+            f"Frozen Arm 1 parameter hash mismatch: expected={saved_state['arm1_param_hash']}, current={current_arm1_hash}"
         )
 
     for arm_label, target_model, state_key in (
@@ -651,20 +1852,18 @@ def load_and_verify_checkpoint(
         ("Arm 3", arm3_model, "arm3_state"),
     ):
         if state_key not in saved_state or not isinstance(saved_state[state_key], dict):
-            raise RuntimeError(f"Checkpoint missing '{state_key}' dictionary for {arm_label}.")
+            raise WS06IntegrityError(f"Checkpoint missing '{state_key}' dictionary for {arm_label}.")
         expected_ln_keys = {k for k in target_model.state_dict().keys() if _is_adaptable_layernorm_key(k)}
         saved_keys = set(saved_state[state_key].keys())
         missing_ln = expected_ln_keys - saved_keys
         if missing_ln:
-            raise RuntimeError(
-                f"Checkpoint {state_key} missing expected LayerNorm keys: {sorted(missing_ln)}"
-            )
+            raise WS06IntegrityError(f"Checkpoint {state_key} missing expected LayerNorm keys: {sorted(missing_ln)}")
         load_res = target_model.load_state_dict(saved_state[state_key], strict=False)
         if load_res.unexpected_keys:
-            raise RuntimeError(f"Unexpected keys in {arm_label} checkpoint state: {load_res.unexpected_keys}")
+            raise WS06IntegrityError(f"Unexpected keys in {arm_label} checkpoint state: {load_res.unexpected_keys}")
 
     if "arm2_opt_state" not in saved_state or "arm3_opt_state" not in saved_state:
-        raise RuntimeError("Checkpoint missing optimizer state dicts ('arm2_opt_state' / 'arm3_opt_state').")
+        raise WS06IntegrityError("Checkpoint missing optimizer state dicts ('arm2_opt_state' / 'arm3_opt_state').")
     arm2_optimizer.load_state_dict(saved_state["arm2_opt_state"])
     arm3_optimizer.load_state_dict(saved_state["arm3_opt_state"])
 
@@ -679,42 +1878,595 @@ def load_and_verify_checkpoint(
     ]
     for label, actual, expected in hash_checks:
         if actual != expected:
-            raise RuntimeError(
+            raise WS06IntegrityError(
                 f"Checkpoint integrity verification failed for {label}: expected={expected}, restored={actual}"
             )
 
-    expected_lines_raw = saved_state.get("records_jsonl_lines")
-    if not isinstance(expected_lines_raw, int) or isinstance(expected_lines_raw, bool) or expected_lines_raw < 0:
-        raise RuntimeError(f"Checkpoint missing or invalid 'records_jsonl_lines': {expected_lines_raw!r}")
-    if expected_lines_raw > 0 and not records_jsonl.exists():
-        raise FileNotFoundError(
-            f"Checkpoint expects {expected_lines_raw} lines in missing records JSONL: {records_jsonl}"
-        )
-    if records_jsonl.exists():
-        with open(records_jsonl, "r", encoding="utf-8") as rf_chk:
-            existing_lines = sum(1 for _ in rf_chk)
-        if existing_lines < expected_lines_raw:
-            raise RuntimeError(
-                f"Prequential records JSONL truncated on resume: expected>={expected_lines_raw}, actual={existing_lines}"
-            )
-
     if "rng_state" not in saved_state:
-        raise RuntimeError("Checkpoint missing required 'rng_state'.")
+        raise WS06IntegrityError("Checkpoint missing required 'rng_state'.")
     try:
         restore_full_rng_state(saved_state["rng_state"])
     except Exception as rng_exc:
-        raise RuntimeError(f"Checkpoint RNG state invalid: {rng_exc}") from rng_exc
+        raise WS06IntegrityError(f"Checkpoint RNG state invalid: {rng_exc}") from rng_exc
 
-    if last_win >= num_windows - 1:
-        print(
-            f"  Completed checkpoint passed full integrity verification "
-            f"(window_idx={last_win}, run_id={state_run_id})! Finalizing..."
+    return saved_state
+
+
+def assert_clean_start_directory(
+    checkpoint_dir: Path,
+    checkpoint_pointer: Path,
+    records_jsonl: Path,
+    audit_jsonl: Path,
+) -> None:
+    """Blocks fresh --no-resume execution when prior run/halt artifacts already exist."""
+    lock_file = checkpoint_dir / CORRUPTION_HALT_LOCK_FILENAME
+    if lock_file.exists():
+        raise WS06IntegrityError(
+            f"Refusing start: permanent corruption quarantine {CORRUPTION_HALT_LOCK_FILENAME} present in {checkpoint_dir}"
         )
-        return num_windows, state_run_id
+    dirty = []
+    for p in (
+        checkpoint_pointer,
+        checkpoint_dir / WAL_FILENAME,
+        checkpoint_dir / GATE_ERROR_HALT_FILENAME,
+        *(checkpoint_dir / slot for slot in FRONTIER_SLOTS),
+    ):
+        if p.exists():
+            dirty.append(str(p))
+    for jp in (records_jsonl, audit_jsonl):
+        if jp.exists() and jp.stat().st_size > 0:
+            dirty.append(str(jp))
+    if dirty:
+        raise WS06IntegrityError(
+            f"Refusing non-resumed start into dirty output/checkpoint directory; existing artifacts: {dirty}"
+        )
 
-    start_window_idx = last_win + 1
-    print(f"  Verified hashes & restored live models, optimizers, and RNG state at window {start_window_idx}!")
-    return start_window_idx, state_run_id
+
+def _cleanup_stale_tmp_files(directory: Path) -> None:
+    if not directory.exists():
+        return
+    for tmp_item in directory.glob(".*.tmp"):
+        if tmp_item.is_file():
+            tmp_item.unlink()
+
+
+def reconcile_and_recover(
+    checkpoint_dir: Path,
+    checkpoint_pointer: Path,
+    records_jsonl: Path,
+    audit_jsonl: Path,
+    num_windows: int,
+    num_updates: int,
+    num_clips: int,
+    device: torch.device,
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    expected_repro_meta: Dict[str, Any],
+    authorize_gate_error_resume: bool = False,
+) -> Tuple[int, Optional[str], Optional[str]]:
+    """
+    Executes WS-06 startup reconciliation across lock files, WAL (PREPARED vs COMMITTED),
+    checkpoint_latest.json, alternating frontier slots, and both JSONLs.
+    Returns (start_window_idx, active_run_id, active_frontier_slot).
+    """
+    lock_path = checkpoint_dir / CORRUPTION_HALT_LOCK_FILENAME
+    if lock_path.exists():
+        raise WS06IntegrityError(
+            f"Run halted under {CORRUPTION_HALT_LOCK_FILENAME}: inspect {checkpoint_dir / FATAL_INCIDENT_FILENAME}. "
+            f"Automatic resumption is permanently blocked."
+        )
+
+    wal_path = checkpoint_dir / WAL_FILENAME
+    gate_halt_path = checkpoint_dir / GATE_ERROR_HALT_FILENAME
+    has_records = records_jsonl.exists() and records_jsonl.stat().st_size > 0
+    has_audit = audit_jsonl.exists() and audit_jsonl.stat().st_size > 0
+
+    if not any((checkpoint_pointer.exists(), wal_path.exists(), gate_halt_path.exists(), has_records, has_audit)):
+        _cleanup_stale_tmp_files(checkpoint_dir)
+        for slot in FRONTIER_SLOTS:
+            orphan_slot = checkpoint_dir / slot
+            if orphan_slot.exists():
+                orphan_slot.unlink()
+        return 0, None, None
+
+    if not checkpoint_pointer.exists() and not wal_path.exists():
+        raise WS06IntegrityError(
+            "Orphaned output artifacts (JSONL/gate-error marker) exist without checkpoint_latest.json or txn_wal.json."
+        )
+
+    ckpt_info: Optional[Dict[str, Any]] = None
+    if checkpoint_pointer.exists():
+        with open(checkpoint_pointer, "r", encoding="utf-8") as fh:
+            ckpt_info = json.load(fh)
+        last_ptr_win = ckpt_info.get("completed_window_idx", -1)
+        if not isinstance(last_ptr_win, int) or isinstance(last_ptr_win, bool) or last_ptr_win < 0 or last_ptr_win >= num_windows:
+            raise WS06IntegrityError(f"Invalid completed_window_idx={last_ptr_win!r} in {checkpoint_pointer}")
+
+    wal_data: Optional[Dict[str, Any]] = None
+    if wal_path.exists():
+        with open(wal_path, "r", encoding="utf-8") as fh:
+            wal_data = json.load(fh)
+
+    _cleanup_stale_tmp_files(checkpoint_dir)
+
+    # Phase A: Reconcile in-flight PREPARED WAL (Roll-Forward after T6, or Case C pointer reconcile)
+    if wal_data is not None and wal_data.get("wal_state") == "PREPARED":
+        wal_win = wal_data.get("window_idx")
+        if not isinstance(wal_win, int) or isinstance(wal_win, bool) or wal_win < 0 or wal_win >= num_windows:
+            raise WS06IntegrityError(f"Invalid WAL window_idx={wal_win!r}")
+
+        if ckpt_info is None:
+            if wal_win != 0 or wal_data.get("prev_window_idx") != -1 or wal_data.get("pre_records_bytes") != 0 or wal_data.get("pre_audit_bytes") != 0:
+                raise WS06IntegrityError("PREPARED WAL without checkpoint_latest.json is only valid for window_idx=0")
+        else:
+            ptr_win = ckpt_info["completed_window_idx"]
+            if wal_data.get("run_id") != ckpt_info.get("run_id"):
+                raise RunIdMismatchError("WAL run_id does not match checkpoint_latest.json run_id")
+            if wal_win not in (ptr_win + 1, ptr_win):
+                raise WS06IntegrityError(f"WAL window_idx={wal_win} incompatible with pointer={ptr_win}")
+
+        verify_reproducibility_metadata(
+            wal_data.get("reproducibility_metadata", {}), expected_repro_meta, "PREPARED WAL"
+        )
+        target_slot = wal_data["target_slot"]
+        target_slot_sha = wal_data["target_slot_sha256"]
+        target_slot_path = checkpoint_dir / target_slot
+        if not target_slot_path.exists() or compute_sha256(target_slot_path) != target_slot_sha:
+            raise WS06IntegrityError(
+                f"PREPARED WAL frontier slot missing or digest mismatch: {target_slot_path}"
+            )
+        # Validate prefix integrity and complete appends/pointer atomically without replaying wal_win
+        append_wal_logs_and_fsync(records_jsonl=records_jsonl, audit_jsonl=audit_jsonl, wal_payload=wal_data)
+        commit_wal_frontier_pointer(
+            checkpoint_dir=checkpoint_dir, checkpoint_pointer=checkpoint_pointer, wal_payload=wal_data
+        )
+        mark_wal_committed(checkpoint_dir=checkpoint_dir, wal_payload=wal_data)
+        with open(checkpoint_pointer, "r", encoding="utf-8") as fh:
+            ckpt_info = json.load(fh)
+
+    elif wal_data is not None and wal_data.get("wal_state") == "COMMITTED":
+        if ckpt_info is None:
+            raise WS06IntegrityError("COMMITTED WAL found without checkpoint_latest.json")
+        if wal_data.get("window_idx") != ckpt_info.get("completed_window_idx"):
+            raise WS06IntegrityError(
+                f"WAL window mismatch: wal={wal_data.get('window_idx')}, pointer={ckpt_info.get('completed_window_idx')}"
+            )
+        if wal_data.get("run_id") != ckpt_info.get("run_id"):
+            raise RunIdMismatchError("WAL run_id disagrees with checkpoint pointer")
+    elif wal_data is not None:
+        raise WS06IntegrityError(f"Unknown WAL state: {wal_data.get('wal_state')!r}")
+
+    if ckpt_info is None:
+        raise WS06IntegrityError("Recovery reached committed state verification without checkpoint_latest.json")
+
+    committed_win = ckpt_info["completed_window_idx"]
+    run_id = ckpt_info["run_id"]
+    active_slot = ckpt_info["state_file"]
+    if ckpt_info.get("reproducibility_metadata") is not None:
+        verify_reproducibility_metadata(ckpt_info["reproducibility_metadata"], expected_repro_meta, "checkpoint_latest.json")
+
+    # Phase B: Verify exact byte size and SHA-256 of both JSONLs against checkpoint_latest.json
+    for label, jpath, bytes_key, sha_key, lines_key in (
+        ("prequential_stream_records.jsonl", records_jsonl, "records_jsonl_bytes", "records_jsonl_sha256", "records_jsonl_lines"),
+        (AUDIT_JSONL_FILENAME, audit_jsonl, "audit_jsonl_bytes", "audit_jsonl_sha256", "audit_jsonl_lines"),
+    ):
+        actual_size, actual_lines, actual_sha = _read_prefix_sha256_and_size(jpath, None)
+        if bytes_key in ckpt_info and actual_size != ckpt_info[bytes_key]:
+            raise WS06IntegrityError(
+                f"{label} byte size mismatch on recovery: expected={ckpt_info[bytes_key]}, actual={actual_size}"
+            )
+        if lines_key in ckpt_info and actual_lines != ckpt_info[lines_key]:
+            raise WS06IntegrityError(
+                f"{label} line count mismatch on recovery: expected={ckpt_info[lines_key]}, actual={actual_lines}"
+            )
+        if sha_key in ckpt_info and ckpt_info[sha_key] and actual_sha != ckpt_info[sha_key]:
+            raise WS06IntegrityError(
+                f"{label} SHA-256 mismatch on recovery: expected={ckpt_info[sha_key]}, actual={actual_sha}"
+            )
+
+    # Phase C: Full audit log + stream log structural & hash-chain verification
+    audit_map = scan_window_audit_log(
+        audit_jsonl_path=audit_jsonl,
+        expected_run_id=run_id,
+        committed_win=committed_win,
+        num_windows=num_windows,
+        num_updates=num_updates,
+    )
+    scan_prequential_stream_log(records_jsonl_path=records_jsonl, committed_win=committed_win, num_clips=num_clips)
+
+    # Phase D: Restore & verify .pt state + RNG + model/optimizer hashes
+    saved_state = _verify_and_restore_pt_payload(
+        ckpt_pt_file=checkpoint_dir / active_slot,
+        expected_pt_sha256=ckpt_info.get("state_file_sha256"),
+        ckpt_info=ckpt_info,
+        device=device,
+        arm1_model=arm1_model,
+        arm2_model=arm2_model,
+        arm2_optimizer=arm2_optimizer,
+        arm3_model=arm3_model,
+        arm3_optimizer=arm3_optimizer,
+    )
+    if saved_state["arm3_model_hash"] != audit_map[committed_win]["arm3_live_model_hash_after"]:
+        raise AuditChainIntegrityError(
+            "Committed frontier slot Arm 3 model hash disagrees with last audit record after-hash"
+        )
+    if committed_win < num_updates and saved_state["arm3_optimizer_hash"] != audit_map[committed_win]["arm3_live_optimizer_hash_after"]:
+        raise AuditChainIntegrityError(
+            "Committed frontier slot Arm 3 optimizer hash disagrees with last audit record after-hash"
+        )
+
+    # Phase E: U-06 Option A gate-error halt enforcement (distinct from RUN_HALTED_CORRUPTION.lock)
+    if gate_halt_path.exists():
+        with open(gate_halt_path, "r", encoding="utf-8") as fh:
+            halt_info = json.load(fh)
+        if halt_info.get("run_id") != run_id or halt_info.get("halted_window_idx") != committed_win:
+            raise WS06IntegrityError(
+                f"RUN_HALTED_GATE_ERROR mismatch: marker={halt_info}, committed_win={committed_win}, run_id={run_id}"
+            )
+        if not authorize_gate_error_resume:
+            raise WS06IntegrityError(
+                f"Run halted cleanly at window {committed_win} under {GATE_ERROR_HALT_FILENAME} "
+                f"(failure_stage={halt_info.get('failure_stage')!r}). Resumption requires explicit authorization "
+                f"after confirming transient cause and identical code/config/manifest."
+            )
+        verify_reproducibility_metadata(
+            halt_info.get("reproducibility_metadata", {}),
+            expected_repro_meta,
+            GATE_ERROR_HALT_FILENAME,
+            require_exact_runner_and_git=True,
+        )
+        cleared_name = f"{GATE_ERROR_HALT_FILENAME}.cleared_{run_id}_{committed_win:04d}.json"
+        os.replace(gate_halt_path, checkpoint_dir / cleared_name)
+        _fsync_dir(checkpoint_dir)
+
+    if committed_win >= num_windows - 1:
+        print(
+            f"  Completed checkpoint passed full WS-06 integrity verification "
+            f"(window_idx={committed_win}, run_id={run_id})!"
+        )
+        return num_windows, run_id, active_slot
+
+    start_window_idx = committed_win + 1
+    print(f"  WS-06 recovered run_id={run_id} cleanly to window {start_window_idx} (slot={active_slot})!")
+    return start_window_idx, run_id, active_slot
+
+
+def load_and_verify_checkpoint(
+    checkpoint_dir: Path,
+    checkpoint_pointer: Path,
+    records_jsonl: Path,
+    num_windows: int,
+    device: torch.device,
+    arm1_model: nn.Module,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+) -> Tuple[int, Optional[str]]:
+    """Compatibility wrapper verifying single checkpoint pointer + .pt + records JSONL."""
+    with open(checkpoint_pointer, "r", encoding="utf-8") as f:
+        ckpt_info = json.load(f)
+    last_win = ckpt_info.get("completed_window_idx", -1)
+    if not isinstance(last_win, int) or isinstance(last_win, bool) or last_win < 0 or last_win >= num_windows:
+        raise WS06IntegrityError(f"Invalid completed_window_idx={last_win!r} in {checkpoint_pointer}")
+    state_file_name = ckpt_info.get("state_file")
+    if not state_file_name or not isinstance(state_file_name, str):
+        raise WS06IntegrityError(f"Checkpoint pointer missing valid 'state_file': {ckpt_info}")
+
+    saved_state = _verify_and_restore_pt_payload(
+        ckpt_pt_file=checkpoint_dir / state_file_name,
+        expected_pt_sha256=ckpt_info.get("state_file_sha256"),
+        ckpt_info=ckpt_info,
+        device=device,
+        arm1_model=arm1_model,
+        arm2_model=arm2_model,
+        arm2_optimizer=arm2_optimizer,
+        arm3_model=arm3_model,
+        arm3_optimizer=arm3_optimizer,
+    )
+    expected_lines_raw = saved_state.get("records_jsonl_lines")
+    if not isinstance(expected_lines_raw, int) or isinstance(expected_lines_raw, bool) or expected_lines_raw < 0:
+        raise WS06IntegrityError(f"Checkpoint missing or invalid 'records_jsonl_lines': {expected_lines_raw!r}")
+    if expected_lines_raw > 0 and not records_jsonl.exists():
+        raise FileNotFoundError(f"Checkpoint expects {expected_lines_raw} lines in missing records JSONL: {records_jsonl}")
+    if records_jsonl.exists():
+        with open(records_jsonl, "r", encoding="utf-8") as rf_chk:
+            existing_lines = sum(1 for _ in rf_chk)
+        if existing_lines != expected_lines_raw:
+            raise WS06IntegrityError(
+                f"Prequential records JSONL line mismatch on resume: expected={expected_lines_raw}, actual={existing_lines}"
+            )
+    if last_win >= num_windows - 1:
+        return num_windows, saved_state["run_id"]
+    return last_win + 1, saved_state["run_id"]
+
+
+def _run_arm2_window_update(
+    arm2_manager: AtomicCandidateManager,
+    arm2_model: nn.Module,
+    arm2_optimizer: torch.optim.Optimizer,
+    arm3_manager: AtomicCandidateManager,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    adapt_inputs: Any,
+    audio_lengths: List[int],
+    win_idx: int,
+    num_updates: int,
+    run_id: str,
+    checkpoint_dir: Path,
+    window_audit: WindowAuditContext,
+    repro_meta: Dict[str, Any],
+) -> None:
+    """Executes Arm 2 unconditional safe transaction; quarantines on fatal rollback corruption."""
+    arm2_m_before, arm2_m_err = _capture_hash_or_marker(compute_model_parameter_hash, arm2_model)
+    arm2_o_before, arm2_o_err = _capture_hash_or_marker(compute_optimizer_state_hash, arm2_optimizer)
+    if arm2_m_err is not None or arm2_o_err is not None:
+        raise HashCaptureError(
+            f"Arm 2 pre-adaptation hash capture failed at window {win_idx}: {arm2_m_before}, {arm2_o_before}"
+        )
+
+    arm2_cand_model, arm2_cand_opt = arm2_manager.create_candidate()
+    arm2_result = arm2_manager.execute_candidate_transaction(
+        candidate_model=arm2_cand_model,
+        candidate_optimizer=arm2_cand_opt,
+        loss_fn=lambda: compute_masked_suta_loss(
+            model=arm2_cand_model,
+            input_values=adapt_inputs.input_values,
+            audio_lengths=audio_lengths,
+            temperature=2.5,
+            alpha=0.5,
+        )[0],
+    )
+    if arm2_result.numerical_status != "SUCCESS_FINITE":
+        arm2_manager.discard_candidate(
+            arm2_cand_model,
+            arm2_cand_opt,
+            expected_live_model_hash=arm2_m_before,
+            expected_live_opt_hash=arm2_o_before,
+        )
+        del arm2_cand_model, arm2_cand_opt
+        print(
+            f"[WS-03 GUARD] Arm 2 numerical guard fired at window {win_idx}: "
+            f"{arm2_result.numerical_status} — {arm2_result.failure_reason}"
+        )
+        return
+
+    try:
+        arm2_manager.promote_candidate(arm2_cand_model, arm2_cand_opt)
+    except FatalRollbackCorruptionError as fatal_err:
+        del arm2_cand_model, arm2_cand_opt
+        window_audit.mark_gate_error(
+            "fatal_rollback_corruption", f"Arm 2 FatalRollbackCorruptionError: {fatal_err}"
+        )
+        diag_rec: Optional[Dict[str, Any]] = None
+        try:
+            diag_rec, _ = window_audit.finalize_window_record(
+                arm3_manager=arm3_manager,
+                arm3_model=arm3_model,
+                arm3_optimizer=arm3_optimizer,
+                is_terminal=False,
+                num_updates=num_updates,
+                allow_hash_failure_for_incident=True,
+            )
+        except Exception:
+            diag_rec = dict(window_audit.record)
+        write_fatal_corruption_quarantine(
+            checkpoint_dir=checkpoint_dir,
+            run_id=run_id,
+            win_idx=win_idx,
+            arm_label="Arm 2",
+            error=fatal_err,
+            diagnostic_audit_record=diag_rec,
+            reproducibility_metadata=repro_meta,
+        )
+        raise
+    except RuntimeError as arm2_promo_err:
+        arm2_manager.discard_candidate(
+            arm2_cand_model,
+            arm2_cand_opt,
+            expected_live_model_hash=arm2_m_before,
+            expected_live_opt_hash=arm2_o_before,
+        )
+        del arm2_cand_model, arm2_cand_opt
+        raise WS06IntegrityError(
+            f"Arm 2 promotion failed (rolled back cleanly) at window {win_idx}: {arm2_promo_err}"
+        ) from arm2_promo_err
+    del arm2_cand_model, arm2_cand_opt
+
+
+def _run_arm3_window_update(
+    arm3_manager: AtomicCandidateManager,
+    arm3_model: nn.Module,
+    arm3_optimizer: torch.optim.Optimizer,
+    adapt_inputs: Any,
+    audio_lengths: List[int],
+    win_idx: int,
+    num_updates: int,
+    run_id: str,
+    checkpoint_dir: Path,
+    processor: Wav2Vec2Processor,
+    device: torch.device,
+    eligible_records: List[Dict[str, Any]],
+    eligible_waves: List[np.ndarray],
+    sentinel_speaker_ids: List[str],
+    sentinel_stratum_groups: List[str],
+    sentinel_ref_lengths: List[int],
+    canonical_strata: Set[str],
+    safety_gate: StreamingSentinelSafetyGateV14,
+    get_or_compute_live_errors_fn: Any,
+    live_error_cache: Dict[str, List[int]],
+    window_audit: WindowAuditContext,
+    repro_meta: Dict[str, Any],
+) -> None:
+    """
+    Executes Arm 3 Policy B candidate adaptation, sentinel gate evaluation,
+    and atomic promotion/discard. Never uses loop `continue`; populates
+    `window_audit` for every outcome and quarantines immediately on fatal rollback.
+    """
+    hash_before_adapt = arm3_manager.get_live_model_hash()
+    opt_hash_before_adapt = arm3_manager.get_live_optimizer_hash()
+    candidate_arm3, cand_optimizer = arm3_manager.create_candidate()
+    candidate_arm3.eval()
+
+    arm3_result = arm3_manager.execute_candidate_transaction(
+        candidate_model=candidate_arm3,
+        candidate_optimizer=cand_optimizer,
+        loss_fn=lambda: compute_masked_suta_loss(
+            model=candidate_arm3,
+            input_values=adapt_inputs.input_values,
+            audio_lengths=audio_lengths,
+            temperature=2.5,
+            alpha=0.5,
+        )[0],
+    )
+    window_audit.record["arm3_numerical_status"] = arm3_result.numerical_status
+
+    if arm3_result.numerical_status != "SUCCESS_FINITE":
+        arm3_manager.discard_candidate(
+            candidate_arm3,
+            cand_optimizer,
+            expected_live_model_hash=hash_before_adapt,
+            expected_live_opt_hash=opt_hash_before_adapt,
+        )
+        del candidate_arm3, cand_optimizer
+        window_audit.mark_numerical_guard(arm3_result.failure_reason)
+        print(
+            f"[WS-06 GUARD] Arm 3 numerical guard fired at window {win_idx}: "
+            f"{arm3_result.numerical_status} — {arm3_result.failure_reason}"
+        )
+        return
+
+    cache_hit: Optional[bool] = None
+    try:
+        current_live_hash = arm3_manager.get_live_model_hash()
+        live_errors, cache_hit = get_or_compute_live_errors_fn(
+            current_live_hash, eligible_records, eligible_waves
+        )
+        cand_errors = compute_sentinel_errors(
+            model=candidate_arm3,
+            processor=processor,
+            eligible_recs=eligible_records,
+            eligible_waves=eligible_waves,
+            device=device,
+            batch_size=SENTINEL_BATCH_SIZE,
+        )
+        assert len(sentinel_speaker_ids) == len(sentinel_stratum_groups)
+        assert len(sentinel_speaker_ids) == len(live_errors)
+        assert len(sentinel_speaker_ids) == len(cand_errors)
+        assert len(sentinel_speaker_ids) == len(sentinel_ref_lengths)
+        assert all(length > 0 for length in sentinel_ref_lengths)
+        assert set(sentinel_stratum_groups) == canonical_strata
+    except Exception as sent_exc:
+        arm3_manager.discard_candidate(
+            candidate_arm3,
+            cand_optimizer,
+            expected_live_model_hash=hash_before_adapt,
+            expected_live_opt_hash=opt_hash_before_adapt,
+        )
+        del candidate_arm3, cand_optimizer
+        window_audit.mark_gate_error(
+            "sentinel_inference", f"{type(sent_exc).__name__}: {sent_exc}", cache_hit=cache_hit
+        )
+        return
+
+    try:
+        gate_result = safety_gate.evaluate_candidate(
+            window_id=win_idx,
+            speaker_ids=sentinel_speaker_ids,
+            stratum_groups=sentinel_stratum_groups,
+            live_errors=live_errors,
+            cand_errors=cand_errors,
+            ref_lengths=sentinel_ref_lengths,
+        )
+    except Exception as gate_exc:
+        arm3_manager.discard_candidate(
+            candidate_arm3,
+            cand_optimizer,
+            expected_live_model_hash=hash_before_adapt,
+            expected_live_opt_hash=opt_hash_before_adapt,
+        )
+        del candidate_arm3, cand_optimizer
+        window_audit.mark_gate_error(
+            "gate_evaluation", f"{type(gate_exc).__name__}: {gate_exc}", cache_hit=cache_hit
+        )
+        return
+
+    window_audit.mark_gate_decision(gate_result, bool(cache_hit))
+    if not gate_result.passed_gate:
+        arm3_manager.discard_candidate(
+            candidate_arm3,
+            cand_optimizer,
+            expected_live_model_hash=hash_before_adapt,
+            expected_live_opt_hash=opt_hash_before_adapt,
+        )
+        del candidate_arm3, cand_optimizer
+        window_audit.mark_rejected()
+        print(
+            f"[WS-06 GATE] Window {win_idx}: REJECT "
+            f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
+            f"reasons={gate_result.rejection_reasons[:1]})"
+        )
+        return
+
+    cand_model_hash_expected = compute_model_parameter_hash(candidate_arm3)
+    cand_opt_hash_expected = compute_optimizer_state_hash(cand_optimizer)
+    try:
+        new_model_hash, new_opt_hash = arm3_manager.promote_candidate(candidate_arm3, cand_optimizer)
+        if new_model_hash != cand_model_hash_expected or new_opt_hash != cand_opt_hash_expected:
+            raise RuntimeError(
+                f"Promoted hash mismatch: model=({new_model_hash} vs {cand_model_hash_expected}), "
+                f"opt=({new_opt_hash} vs {cand_opt_hash_expected})"
+            )
+    except FatalRollbackCorruptionError as fatal_err:
+        del candidate_arm3, cand_optimizer
+        window_audit.mark_gate_error(
+            "fatal_rollback_corruption",
+            f"FatalRollbackCorruptionError: {fatal_err}",
+            cache_hit=bool(cache_hit),
+        )
+        fatal_rec, _ = window_audit.finalize_window_record(
+            arm3_manager=arm3_manager,
+            arm3_model=arm3_model,
+            arm3_optimizer=arm3_optimizer,
+            is_terminal=False,
+            num_updates=num_updates,
+            allow_hash_failure_for_incident=True,
+        )
+        write_fatal_corruption_quarantine(
+            checkpoint_dir=checkpoint_dir,
+            run_id=run_id,
+            win_idx=win_idx,
+            arm_label="Arm 3",
+            error=fatal_err,
+            diagnostic_audit_record=fatal_rec,
+            reproducibility_metadata=repro_meta,
+        )
+        print(f"[WS-06 FATAL] Window {win_idx}: FatalRollbackCorruptionError during promote_candidate; quarantined.")
+        raise
+    except RuntimeError as promo_err:
+        arm3_manager.discard_candidate(
+            candidate_arm3,
+            cand_optimizer,
+            expected_live_model_hash=hash_before_adapt,
+            expected_live_opt_hash=opt_hash_before_adapt,
+        )
+        del candidate_arm3, cand_optimizer
+        window_audit.mark_gate_error(
+            "promotion_failure", f"{type(promo_err).__name__}: {promo_err}", cache_hit=bool(cache_hit)
+        )
+        return
+
+    live_error_cache.clear()
+    window_audit.mark_promoted()
+    del candidate_arm3, cand_optimizer
+    print(
+        f"[WS-06 GATE] Window {win_idx}: ACCEPT "
+        f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
+        f"new_model_hash={new_model_hash[:12]})"
+    )
 
 
 def run_cohort3_benchmark(
@@ -724,7 +2476,8 @@ def run_cohort3_benchmark(
     output_dir: Path,
     checkpoint_dir: Path,
     checkpoint_interval: int = 50,
-    resume: bool = True
+    resume: bool = True,
+    authorize_gate_error_resume: bool = False,
 ) -> Dict[str, Any]:
     print("=" * 80)
     print("STAGE 6M COHORT 3 CONFIRMATORY STREAMING BENCHMARK (KAGGLE GPU)")
@@ -857,32 +2610,50 @@ def run_cohort3_benchmark(
     print(f"  Streaming Configuration:   {num_windows} windows, K={WINDOW_SIZE_K}, U={num_updates} candidate updates")
     print(f"  Safety Gate:               Protocol v1.4.0 OBF Schedule (alpha=0.05, zero disparity tolerance)")
 
-    # 6. Checkpoint & Recovery State Setup
+    # 6. Checkpoint & Recovery State Setup (WS-06 WAL + Reproducibility Metadata)
     output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_pointer = checkpoint_dir / "checkpoint_latest.json"
     records_jsonl = output_dir / "prequential_stream_records.jsonl"
+    audit_jsonl = output_dir / AUDIT_JSONL_FILENAME
+
+    repro_meta = collect_reproducibility_metadata(
+        manifest_sha256=m_hash,
+        ledger_sha256=l_hash,
+        num_windows=num_windows,
+        num_updates=num_updates,
+    )
 
     start_window_idx = 0
-    # WS-05 (Phase 8): Run-level UUID preserved across verified checkpoint resumes.
+    active_slot: Optional[str] = None
     run_id = str(uuid.uuid4())
-    if resume and checkpoint_pointer.exists():
-        print("\n[Step 5] Checkpoint Detected! Verifying Hashes & Inspecting Resume...")
-        start_window_idx, resumed_run_id = load_and_verify_checkpoint(
+    if resume:
+        start_window_idx, resumed_run_id, active_slot = reconcile_and_recover(
             checkpoint_dir=checkpoint_dir,
             checkpoint_pointer=checkpoint_pointer,
             records_jsonl=records_jsonl,
+            audit_jsonl=audit_jsonl,
             num_windows=num_windows,
+            num_updates=num_updates,
+            num_clips=num_clips,
             device=device,
             arm1_model=arm1_model,
             arm2_model=arm2_model,
             arm2_optimizer=arm2_optimizer,
             arm3_model=arm3_model,
             arm3_optimizer=arm3_optimizer,
+            expected_repro_meta=repro_meta,
+            authorize_gate_error_resume=authorize_gate_error_resume,
         )
         if resumed_run_id:
             run_id = resumed_run_id
-        print(f"  Resuming run_id={run_id} from window {start_window_idx} / {num_windows}...")
+    else:
+        assert_clean_start_directory(
+            checkpoint_dir=checkpoint_dir,
+            checkpoint_pointer=checkpoint_pointer,
+            records_jsonl=records_jsonl,
+            audit_jsonl=audit_jsonl,
+        )
     print(f"  Active Run ID: {run_id}")
 
     print("\n" + "=" * 80)
@@ -971,17 +2742,17 @@ def run_cohort3_benchmark(
         current_live_model_hash: str,
         eligible_recs: List[Dict[str, Any]],
         eligible_waves_list: List[np.ndarray],
-    ) -> List[int]:
+    ) -> Tuple[List[int], bool]:
         """
-        Returns cached per-utterance live edit-distance error list if live model hash,
-        sentinel manifest digest, inference config digest, and eval mode all match.
+        Returns (errors_list, cache_hit) if live model hash, sentinel manifest digest,
+        inference config digest, and eval mode all match.
         """
         cache_key = (
             f"{current_live_model_hash}|{_sentinel_manifest_hash}"
             f"|{_inference_config_hash}|train={bool(arm3_model.training)}"
         )
         if cache_key in _live_error_cache:
-            return _live_error_cache[cache_key]
+            return _live_error_cache[cache_key], True
         all_live_errors = compute_sentinel_errors(
             model=arm3_model,
             processor=processor,
@@ -992,219 +2763,169 @@ def run_cohort3_benchmark(
         )
         _live_error_cache.clear()
         _live_error_cache[cache_key] = all_live_errors
-        return all_live_errors
+        return all_live_errors, False
 
-    # 8. Main Streaming Adaptation Loop
+    # 8. Main Streaming Adaptation Loop (WS-06 Two-Phase Recoverable Commit Protocol)
     t_stream_start = time.time()
     for win_idx in range(start_window_idx, num_windows):
         t_win_0 = time.time()
+        is_terminal = win_idx >= num_updates
         start_clip = win_idx * WINDOW_SIZE_K
         end_clip = min(start_clip + WINDOW_SIZE_K, num_clips)
         batch_records = eval_records[start_clip:end_clip]
 
-        # Load waveforms for current window
-        batch_waveforms = [
-            load_and_resample_audio(audio_dir / f"{r['recording_id']}.mp3", target_sr=16000)[0]
-            for r in batch_records
-        ]
+        window_audit = WindowAuditContext.initialize(
+            run_id=run_id,
+            window_idx=win_idx,
+            is_terminal=is_terminal,
+            arm3_manager=arm3_manager,
+        )
 
-        # Prequential Inference across all 3 arms (Reference transcripts SEALED)
-        hyps_arm1 = batch_transcribe(arm1_model, processor, batch_waveforms, device)
-        hyps_arm2 = batch_transcribe(arm2_model, processor, batch_waveforms, device)
-        hyps_arm3 = batch_transcribe(arm3_model, processor, batch_waveforms, device)
-
-        # Log prequential predictions
-        with open(records_jsonl, "a", encoding="utf-8") as rf:
-            for idx, r in enumerate(batch_records):
-                record_entry = {
+        def _finalize_uncommitted_incident(err_exc: BaseException, filename_prefix: str) -> None:
+            if not window_audit._finalized:
+                if window_audit.record.get("arm3_decision_reason") is None:
+                    window_audit.mark_unexpected_incomplete(f"{type(err_exc).__name__}: {err_exc}")
+                diag_rec, _ = window_audit.finalize_window_record(
+                    arm3_manager=arm3_manager,
+                    arm3_model=arm3_model,
+                    arm3_optimizer=arm3_optimizer,
+                    is_terminal=is_terminal,
+                    num_updates=num_updates,
+                    allow_hash_failure_for_incident=True,
+                )
+            else:
+                diag_rec = dict(window_audit.record)
+            _atomic_write_json(
+                checkpoint_dir / f"{filename_prefix}_win_{win_idx:04d}.json",
+                {
                     "window_idx": win_idx,
-                    "recording_id": r["recording_id"],
-                    "speaker_id": r["speaker_id"],
-                    "stratum_code": r["stratum_code"],
-                    "hyp_arm1": hyps_arm1[idx],
-                    "hyp_arm2": hyps_arm2[idx],
-                    "hyp_arm3": hyps_arm3[idx],
-                }
-                rf.write(json.dumps(record_entry) + "\n")
-
-        # Adaptation Step (Terminal window U = W - 1 is prediction-only)
-        if win_idx < num_updates:
-            # Prepare inputs for SUTA adaptation step
-            adapt_inputs = processor(batch_waveforms, sampling_rate=16000, return_tensors="pt", padding=True).to(device)
-            audio_lengths = [len(w) for w in batch_waveforms]
-
-            # Arm 2: Unconditional SUTA adaptation update (entropy + MCC on valid acoustic frames)
-            # WS-03 (Phase 8): All adaptation updates route through AtomicCandidateManager safe
-            # transaction. Arm 2 has no gate: promote candidate unconditionally if numerically valid.
-            arm2_candidate_model, arm2_candidate_optimizer = arm2_manager.create_candidate()
-            _arm2_adapt_inputs = adapt_inputs  # captured for lambda closure
-            _arm2_audio_lengths = audio_lengths
-            arm2_result = arm2_manager.execute_candidate_transaction(
-                candidate_model=arm2_candidate_model,
-                candidate_optimizer=arm2_candidate_optimizer,
-                loss_fn=lambda: compute_masked_suta_loss(
-                    model=arm2_candidate_model,
-                    input_values=_arm2_adapt_inputs.input_values,
-                    audio_lengths=_arm2_audio_lengths,
-                    temperature=2.5,
-                    alpha=0.5
-                )[0]
-            )
-            if arm2_result.numerical_status == "SUCCESS_FINITE":
-                arm2_manager.promote_candidate(arm2_candidate_model, arm2_candidate_optimizer)
-            else:
-                # Numerical guard fired: discard and verify live state invariant
-                arm2_manager.discard_candidate(arm2_candidate_model, arm2_candidate_optimizer)
-                print(f"[WS-03 GUARD] Arm 2 numerical guard fired at window {win_idx}: "
-                      f"{arm2_result.numerical_status} — {arm2_result.failure_reason}")
-            del arm2_candidate_model, arm2_candidate_optimizer
-
-            # Arm 3: DSG Gate-Controlled SUTA update
-            # WS-05 (Phase 8): Candidate creation via ACM create_candidate() (Policy B / D-01).
-            # Manual deepcopy + setup_suta_optimizer removed; clone_optimizer() inside ACM
-            # preserves live optimizer moments (warm-start) with fully isolated storage.
-            hash_before_adapt = arm3_manager.get_live_model_hash()
-            opt_hash_before_adapt = arm3_manager.get_live_optimizer_hash()
-            candidate_arm3, cand_optimizer = arm3_manager.create_candidate()
-            candidate_arm3.eval()
-
-            _arm3_adapt_inputs = adapt_inputs  # captured for lambda closure
-            _arm3_audio_lengths = audio_lengths
-            arm3_result = arm3_manager.execute_candidate_transaction(
-                candidate_model=candidate_arm3,
-                candidate_optimizer=cand_optimizer,
-                loss_fn=lambda: compute_masked_suta_loss(
-                    model=candidate_arm3,
-                    input_values=_arm3_adapt_inputs.input_values,
-                    audio_lengths=_arm3_audio_lengths,
-                    temperature=2.5,
-                    alpha=0.5
-                )[0]
+                    "error_type": type(err_exc).__name__,
+                    "error_message": str(err_exc),
+                    "audit_record": diag_rec,
+                    "reproducibility_metadata": repro_meta,
+                },
             )
 
-            if arm3_result.numerical_status != "SUCCESS_FINITE":
-                # Numerical guard fired: discard candidate, verify live invariant (model + optimizer), skip gate.
-                # WS-05 INTERIM LIMITATION: `continue` is intentionally retained pending WS-06
-                # centralized finalizer authorization. Because Arm 2 already promoted earlier in
-                # this window, a crash/resume after a numerical-guard window without a checkpoint
-                # is NOT safely resumable (window replay would double-step Arm 2). WS-06 must
-                # coordinate model/optimizer state, checkpoints, and JSONL audit commits atomically.
-                arm3_manager.discard_candidate(
-                    candidate_arm3,
-                    cand_optimizer,
-                    expected_live_model_hash=hash_before_adapt,
-                    expected_live_opt_hash=opt_hash_before_adapt,
+        try:
+            if window_audit._pre_hash_error is not None:
+                raise HashCaptureError(
+                    f"Pre-window hash capture failed at window {win_idx}: {window_audit._pre_hash_error}"
+                ) from window_audit._pre_hash_error
+
+            # Load waveforms and run prequential inference (buffered in RAM until T7 WAL append)
+            batch_waveforms = [
+                load_and_resample_audio(audio_dir / f"{r['recording_id']}.mp3", target_sr=16000)[0]
+                for r in batch_records
+            ]
+            hyps_arm1 = batch_transcribe(arm1_model, processor, batch_waveforms, device)
+            hyps_arm2 = batch_transcribe(arm2_model, processor, batch_waveforms, device)
+            hyps_arm3 = batch_transcribe(arm3_model, processor, batch_waveforms, device)
+
+            pending_stream_lines = [
+                json.dumps(
+                    {
+                        "window_idx": win_idx,
+                        "recording_id": r["recording_id"],
+                        "speaker_id": r["speaker_id"],
+                        "stratum_code": r["stratum_code"],
+                        "hyp_arm1": hyps_arm1[idx],
+                        "hyp_arm2": hyps_arm2[idx],
+                        "hyp_arm3": hyps_arm3[idx],
+                    }
                 )
-                del candidate_arm3, cand_optimizer
-                print(f"[WS-05 GUARD] Arm 3 numerical guard fired at window {win_idx}: "
-                      f"{arm3_result.numerical_status} — {arm3_result.failure_reason}")
-                continue  # WS-06: replace with structured if/else + crash-consistent finalizer & checkpointing
+                + "\n"
+                for idx, r in enumerate(batch_records)
+            ]
+            pending_stream_payload_utf8 = "".join(pending_stream_lines)
 
-            # WS-05: Evaluate Candidate against Full 1,500-clip Sentinel Panel (authoritative DSG gate)
-            # U-05-A: Use canonical eligible_records list (single-pass, pre-built above).
-            # All five arrays share the same index order — no speaker-ID membership alignment.
+            # Adaptation & Gate Evaluation (Terminal window U = W - 1 is prediction-only)
+            if not is_terminal:
+                adapt_inputs = processor(batch_waveforms, sampling_rate=16000, return_tensors="pt", padding=True).to(device)
+                audio_lengths = [len(w) for w in batch_waveforms]
 
-            # 1. Retrieve or compute per-utterance live errors (hash-keyed cache)
-            current_live_hash = arm3_manager.get_live_model_hash()
-            live_errors: List[int] = get_or_compute_live_errors(
-                current_live_hash, eligible_records, eligible_waves
-            )
-
-            # 2. Compute per-utterance candidate errors via batched sentinel inference
-            cand_errors: List[int] = compute_sentinel_errors(
-                model=candidate_arm3,
-                processor=processor,
-                eligible_recs=eligible_records,
-                eligible_waves=eligible_waves,
-                device=device,
-                batch_size=SENTINEL_BATCH_SIZE,
-            )
-
-            # 3. Mandatory alignment assertions before gate call (U-05-A contract)
-            assert len(sentinel_speaker_ids) == len(sentinel_stratum_groups)
-            assert len(sentinel_speaker_ids) == len(live_errors)
-            assert len(sentinel_speaker_ids) == len(cand_errors)
-            assert len(sentinel_speaker_ids) == len(sentinel_ref_lengths)
-            assert all(length > 0 for length in sentinel_ref_lengths)
-            assert set(sentinel_stratum_groups) == canonical_strata
-
-            # 4. Call authoritative DSG gate with per-utterance arrays
-            # window_id = win_idx (raw stream window index; OBF look-index convention preserved, U-01)
-            gate_result = safety_gate.evaluate_candidate(
-                window_id=win_idx,
-                speaker_ids=sentinel_speaker_ids,
-                stratum_groups=sentinel_stratum_groups,
-                live_errors=live_errors,
-                cand_errors=cand_errors,
-                ref_lengths=sentinel_ref_lengths,
-            )
-
-            # 5. Atomic promotion or discard based on gate_result.passed_gate
-            if gate_result.passed_gate:
-                # ACM atomic promotion: candidate model + optimizer promoted together (D-01, D-03)
-                cand_model_hash_expected = compute_model_parameter_hash(candidate_arm3)
-                cand_opt_hash_expected = compute_optimizer_state_hash(cand_optimizer)
-                try:
-                    new_model_hash, new_opt_hash = arm3_manager.promote_candidate(
-                        candidate_arm3, cand_optimizer
-                    )
-                except FatalRollbackCorruptionError:
-                    # FRC-1 / FRC-2: Live state corrupted/unknown — do NOT call discard_candidate().
-                    del candidate_arm3, cand_optimizer
-                    print(f"[WS-05 FATAL] Window {win_idx}: FatalRollbackCorruptionError during promote_candidate; aborting.")
-                    raise
-                except RuntimeError:
-                    # Non-fatal promotion error: ACM rollback restored live state. Verify both hashes and fail closed.
-                    arm3_manager.discard_candidate(
-                        candidate_arm3,
-                        cand_optimizer,
-                        expected_live_model_hash=hash_before_adapt,
-                        expected_live_opt_hash=opt_hash_before_adapt,
-                    )
-                    del candidate_arm3, cand_optimizer
-                    raise
-                assert new_model_hash == cand_model_hash_expected, (
-                    f"Promoted model hash mismatch: {new_model_hash} != {cand_model_hash_expected}"
+                _run_arm2_window_update(
+                    arm2_manager=arm2_manager,
+                    arm2_model=arm2_model,
+                    arm2_optimizer=arm2_optimizer,
+                    arm3_manager=arm3_manager,
+                    arm3_model=arm3_model,
+                    arm3_optimizer=arm3_optimizer,
+                    adapt_inputs=adapt_inputs,
+                    audio_lengths=audio_lengths,
+                    win_idx=win_idx,
+                    num_updates=num_updates,
+                    run_id=run_id,
+                    checkpoint_dir=checkpoint_dir,
+                    window_audit=window_audit,
+                    repro_meta=repro_meta,
                 )
-                assert new_opt_hash == cand_opt_hash_expected, (
-                    f"Promoted optimizer hash mismatch: {new_opt_hash} != {cand_opt_hash_expected}"
-                )
-                print(f"[WS-05 GATE] Window {win_idx}: ACCEPT "
-                      f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
-                      f"new_model_hash={new_model_hash[:12]})")
-                # Invalidate live-error cache: live model has changed after promotion
-                _live_error_cache.clear()
-            else:
-                # Gate rejected: discard candidate, verify live model + optimizer state invariance
-                arm3_manager.discard_candidate(
-                    candidate_arm3,
-                    cand_optimizer,
-                    expected_live_model_hash=hash_before_adapt,
-                    expected_live_opt_hash=opt_hash_before_adapt,
-                )
-                print(f"[WS-05 GATE] Window {win_idx}: REJECT "
-                      f"(delta_r={gate_result.delta_r:+.4f}%, ucb_r={gate_result.ucb_r:+.4f}%, "
-                      f"reasons={gate_result.rejection_reasons[:1]})")
 
-            del candidate_arm3, cand_optimizer
+                _run_arm3_window_update(
+                    arm3_manager=arm3_manager,
+                    arm3_model=arm3_model,
+                    arm3_optimizer=arm3_optimizer,
+                    adapt_inputs=adapt_inputs,
+                    audio_lengths=audio_lengths,
+                    win_idx=win_idx,
+                    num_updates=num_updates,
+                    run_id=run_id,
+                    checkpoint_dir=checkpoint_dir,
+                    processor=processor,
+                    device=device,
+                    eligible_records=eligible_records,
+                    eligible_waves=eligible_waves,
+                    sentinel_speaker_ids=sentinel_speaker_ids,
+                    sentinel_stratum_groups=sentinel_stratum_groups,
+                    sentinel_ref_lengths=sentinel_ref_lengths,
+                    canonical_strata=canonical_strata,
+                    safety_gate=safety_gate,
+                    get_or_compute_live_errors_fn=get_or_compute_live_errors,
+                    live_error_cache=_live_error_cache,
+                    window_audit=window_audit,
+                    repro_meta=repro_meta,
+                )
 
-        # Checkpoint serialization
-        if (win_idx + 1) % checkpoint_interval == 0 or win_idx == num_windows - 1:
-            with open(records_jsonl, "r", encoding="utf-8") as rf_cnt:
-                rec_lines_cnt = sum(1 for _ in rf_cnt)
-            save_verified_checkpoint(
-                checkpoint_dir=checkpoint_dir,
-                checkpoint_pointer=checkpoint_pointer,
-                win_idx=win_idx,
-                run_id=run_id,
-                arm1_model=arm1_model,
-                arm2_model=arm2_model,
-                arm2_optimizer=arm2_optimizer,
+            # T4: Centralized finalization -> T5..T8 WAL commit (runs for ALL non-fatal outcomes)
+            audit_rec, hash_exc = window_audit.finalize_window_record(
+                arm3_manager=arm3_manager,
                 arm3_model=arm3_model,
                 arm3_optimizer=arm3_optimizer,
-                rec_lines_cnt=rec_lines_cnt,
-                sentinel_panel_summary=sentinel_panel_summary,
+                is_terminal=is_terminal,
+                num_updates=num_updates,
             )
+            if hash_exc is not None:
+                raise HashCaptureError(
+                    f"Post-window hash capture failed at window {win_idx}: {hash_exc}"
+                ) from hash_exc
+        except FatalRollbackCorruptionError:
+            raise
+        except HashCaptureError as h_exc:
+            _finalize_uncommitted_incident(h_exc, "uncommitted_hash_failure")
+            raise
+        except Exception as unexp_exc:
+            _finalize_uncommitted_incident(unexp_exc, "uncommitted_unexpected")
+            raise
+
+        active_slot, _ = commit_and_handle_window_outcome(
+            checkpoint_dir=checkpoint_dir,
+            checkpoint_pointer=checkpoint_pointer,
+            records_jsonl=records_jsonl,
+            audit_jsonl=audit_jsonl,
+            win_idx=win_idx,
+            num_windows=num_windows,
+            checkpoint_interval=checkpoint_interval,
+            run_id=run_id,
+            active_slot=active_slot,
+            arm1_model=arm1_model,
+            arm2_model=arm2_model,
+            arm2_optimizer=arm2_optimizer,
+            arm3_model=arm3_model,
+            arm3_optimizer=arm3_optimizer,
+            pending_stream_payload_utf8=pending_stream_payload_utf8,
+            audit_record=audit_rec,
+            reproducibility_metadata=repro_meta,
+            sentinel_panel_summary=sentinel_panel_summary,
+        )
 
         t_win_elapsed = time.time() - t_win_0
         if (win_idx + 1) % 25 == 0 or win_idx == num_windows - 1:
@@ -1226,9 +2947,11 @@ def run_cohort3_benchmark(
         "total_clips": num_clips,
         "elapsed_seconds": t_total,
         "output_tar": str(tar_path),
+        "audit_jsonl_path": str(audit_jsonl),
         "run_id": run_id,
         "optimizer_policy_id": OPTIMIZER_POLICY_ID,
         "sentinel_panel_summary": sentinel_panel_summary,
+        "reproducibility_metadata": repro_meta,
     }
 
 
@@ -1239,6 +2962,11 @@ def main():
     parser.add_argument("--checkpoint-dir", type=Path, default=Path("/kaggle/working/checkpoints/stage6m"))
     parser.add_argument("--checkpoint-interval", type=int, default=50)
     parser.add_argument("--no-resume", action="store_true", help="Disable checkpoint resume")
+    parser.add_argument(
+        "--authorize-gate-error-resume",
+        action="store_true",
+        help="Explicitly authorize resuming past RUN_HALTED_GATE_ERROR when code/config/manifest match identically",
+    )
     args = parser.parse_args()
 
     manifest_path, ledger_path, audio_dir = resolve_paths(args.custom_root)
@@ -1249,7 +2977,8 @@ def main():
         output_dir=args.output_dir,
         checkpoint_dir=args.checkpoint_dir,
         checkpoint_interval=args.checkpoint_interval,
-        resume=(not args.no_resume)
+        resume=(not args.no_resume),
+        authorize_gate_error_resume=args.authorize_gate_error_resume,
     )
 
 
